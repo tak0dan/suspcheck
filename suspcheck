@@ -620,7 +620,7 @@ def check(folder, quiet=False):
             return False
         if answer.lower() not in ("y", "yes"):
             return False
-    elif not quiet:
+    elif not quiet and not findings.items:
         print(f"suspcheck: {base}: nothing suspicious found", file=sys.stderr)
     accepted.parent.mkdir(parents=True, exist_ok=True)
     accepted.touch()
