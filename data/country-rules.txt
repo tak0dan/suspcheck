@@ -4,10 +4,10 @@
 # Format:   .suffix   [allow|warn|ask|block]   # note
 # These are the suffixes of the countries under the sanctions regimes of the EU, the UK, the USA and Ukraine's NSDC.
 # Add or remove any suffix for your own computer in ~/.config/suspcheck/country-rules.txt or in the settings window.
-.ru   ask   # contact address on .ru
-.xn--p1ai   ask   # contact address on .рф
-.su   ask   # contact address on .su
-.by   ask   # contact address on .by
-.ir   ask   # contact address on .ir
-.kp   ask   # contact address on .kp
-.cn   ask   # contact address on .cn
+.ru   ask
+.xn--p1ai   ask
+.su   ask
+.by   ask
+.ir   ask
+.kp   ask
+.cn   ask

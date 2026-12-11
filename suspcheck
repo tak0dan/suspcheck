@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 ENV = os.environ.get
 SHARE = pathlib.Path(ENV("SUSPCHECK_SHARE", "/usr/share/suspcheck"))
 if not SHARE.is_dir():
@@ -50,7 +50,7 @@ FEEDS = {
     "sanctions-ofac": ("https://www.treasury.gov/ofac/downloads/sdn.csv", "ofac", 100),
     "sanctions-eu": ("https://webgate.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw", "eu", 100),
     "sanctions-uk": ("https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.csv", "uk", 100),
-    "sanctions-un": ("https://scsanctions.un.org/resources/xml/en/consolidated.xml", "un", 30),
+    "sanctions-un": ("https://scsanctions.un.org/resources/xml/en/consolidated.xml", "un", 10),
     "aur-incidents": ("https://md.archlinux.org/s/SxbqukK6IA/download", "names", 200),
     "aur-meta": (AUR + "/packages-meta-v1.json.gz", "meta", 20000),
 }

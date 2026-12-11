@@ -1,6 +1,6 @@
 # Maintainer: tak_0 <200241398+tak0dan@users.noreply.github.com>
 pkgname=suspcheck
-pkgver=2.1.0
+pkgver=2.1.1
 pkgrel=1
 pkgdesc="Checks AUR packages for malware patterns, bad hosts, sanctioned sources and maintainer alerts before paru, yay or UNI builds them (with a settings window)"
 arch=('any')
