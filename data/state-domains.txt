@@ -2,6 +2,7 @@
 # Entries really named on an official sanctions list are not here but in the downloaded lists (and sanctioned-entities.txt): they BLOCK.
 # Format:   domain-or-.suffix   [allow|warn|ask|block]   # note.   Change levels or add your own in the settings window.
 # Compiled by hand from public information (2026-12-11); not an official list.
+.ru   block   # every .ru name is blocked (owner decision 2026-12-11); only the sudo password lifts it, see allow-domain
 .gov.ru   # Russian government
 .mil.ru   # Russian armed forces
 .gov.by   # Belarusian government

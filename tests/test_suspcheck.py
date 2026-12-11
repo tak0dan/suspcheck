@@ -116,9 +116,10 @@ class Lists(unittest.TestCase):
         self.assertIn("says nothing about who the person is", alert["text"])
 
     def test_state_domains_ask_and_modes_change_that(self):
-        src = PLAIN + "source+=('https://files.gov.ru/x.tar')\n"
+        src = PLAIN + "source+=('https://files.gov.by/x.tar')\n"
         self.assertEqual(level(src)[0], "confirm")
-        self.assertEqual(level(PLAIN + "source+=('https://example.ru/x.tar')\n")[0], "pass")       # no whole-TLD rule is shipped
+        self.assertEqual(level(PLAIN + "source+=('https://example.ru/x.tar')\n")[0], "block")      # .ru is blocked (owner decision)
+        self.assertEqual(level(PLAIN + "source+=('https://example.by/x.tar')\n")[0], "pass")       # no other whole-TLD rule is shipped
         cfg = TMP / "cfg" / "suspcheck"
         cfg.mkdir(parents=True, exist_ok=True)
         try:
@@ -133,16 +134,23 @@ class Lists(unittest.TestCase):
         finally:
             (cfg / "suspcheck.conf").write_text("")
 
-    def test_named_entity_blocks_and_own_allow_entry_overrides_with_a_log(self):
+    def test_named_entity_blocks_and_only_an_admin_allow_entry_overrides_with_a_log(self):
         src = PLAIN + "source+=('https://www.vtb.ru/x.tar')\n"
         self.assertEqual(level(src)[0], "block")
         cfg = TMP / "cfg" / "suspcheck"
         cfg.mkdir(parents=True, exist_ok=True)
+        admin = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+        old_etc = s.ETC
         try:
             (cfg / "allow-domains.txt").write_text("vtb.ru\n")
+            self.assertEqual(level(src)[0], "block")           # an entry in the user's own folder lifts no block
+            (cfg / "allow-domains.txt").write_text("")
+            s.ETC = admin
+            (admin / "allow-domains.txt").write_text("vtb.ru\n")   # written with the sudo password by allow-domain
             self.assertEqual(level(src)[0], "pass")
             self.assertIn("vtb.ru", (TMP / "user" / "overrides.log").read_text())
         finally:
+            s.ETC = old_etc
             (cfg / "allow-domains.txt").write_text("")
 
     def test_feed_parsers(self):
@@ -209,9 +217,10 @@ class Gate(unittest.TestCase):
 
     def test_allow_domain_needs_the_password(self):
         env, base = self.isolated()
+        env["SUSPCHECK_ETC"] = str(base / "etc")
         self.assertEqual(self.run_tool(".", "allow-domain", "vtb.ru", env=dict(env, SUSPCHECK_SUDO="false")).returncode, 1)
         self.assertEqual(self.run_tool(".", "allow-domain", "vtb.ru", env=dict(env, SUSPCHECK_SUDO="true")).returncode, 0)
-        self.assertIn("vtb.ru", (base / "cfg" / "suspcheck" / "allow-domains.txt").read_text())
+        self.assertIn("vtb.ru", (base / "etc" / "allow-domains.txt").read_text())
 
     def test_switch_off_in_the_settings(self):
         folder = pathlib.Path(tempfile.mkdtemp(dir=TMP))

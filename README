@@ -44,11 +44,11 @@ EU, UK, US and UN lists already cover the regimes that Ukraine's partners apply.
 What the defaults do (and do not do)
 ------------------------------------
 * Anything that a **sanctions list** names (a website or an e-mail address in an entry of OFAC, EU, UK or UN) is BLOCKED, the strongest
-  level, together with the few named entities in `sanctioned-entities.txt`. Only real list entries count: whole domain endings
-  and companies that no list names are not blocked. A blocked sanctions hit is not an "are you sure?" question: building it needs your
+  level, together with the few named entities in `sanctioned-entities.txt`. Only real list entries count, with one exception
+  decided by the owner: every `.ru` name is blocked as well (a package source or website on `.ru`; a maintainer's `.ru` address is only an alert). A blocked sanctions hit is not an "are you sure?" question: building it needs your
   sudo password, which is asked by sudo itself and is logged in ~/.cache/suspcheck/overrides.log. To allow a domain for good use
-  `suspcheck allow-domain HOST` (also asks for the password) or put it in ~/.config/suspcheck/allow-domains.txt on purpose;
-  every time that hides a list hit it is logged.
+  `suspcheck allow-domain HOST`: it asks for the password and writes the entry to /etc/suspcheck/allow-domains.txt, the only
+  allow list that lifts a block (an entry in ~/.config/suspcheck/allow-domains.txt lifts nothing of that kind); every use is logged.
 * **Government, military and state-corporation domains** of Russia, Belarus, Iran, North Korea and China (`.gov.ru`, `.mil.ru`,
   `.gov.by`, `.gov.ir`, `.gov.kp`, `.gov.cn`, ... and a short list of state companies and media in `state-domains.txt`) ASK by default;
   set the permission of the list to block in the settings if you want a ban.

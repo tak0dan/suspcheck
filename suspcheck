@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 ENV = os.environ.get
 SHARE = pathlib.Path(ENV("SUSPCHECK_SHARE", "/usr/share/suspcheck"))
 if not SHARE.is_dir():
@@ -621,8 +621,15 @@ def check_addresses(files, findings, config, folder="."):
     for host, where in hosts.items():
         mine = match_domain(host, domain_rows)
         if mine and mine["level"] == "allow":
-            log_override(host, sanction_feeds, named_rows)
-            continue
+            # A block (sanctions list, named entity, state domain set to block) is lifted only by an allow entry the administrator
+            # made with the sudo password (/etc/suspcheck); an entry in the user's own folder lifts nothing of that kind.
+            state_now = match_domain(host, state_rows)
+            hard = any(listed(host, v) for _, v in sanction_feeds) or bool(match_domain(host, [r for r in named_rows if r["level"] != "allow"])) \
+                or bool(state_now and state_now["level"] == "block")
+            if not (hard and mine.get("origin") == "user"):
+                log_override(host, sanction_feeds, named_rows)
+                continue
+            mine = None
         for list_name, values in sources:
             if listed(host, values):
                 findings.add(f"bad-host:{host}", 100, f"{host} is on a malware or phishing list ({list_name})", where,
@@ -1175,12 +1182,19 @@ def allow_domain(host):
     if not sudo_password():
         print("suspcheck: the password was not accepted; nothing changed", file=sys.stderr)
         return 1
-    folder = config_dir()
-    folder.mkdir(parents=True, exist_ok=True)
+    line = f"{host}   # allowed with the sudo password on {time.strftime('%Y-%m-%d')}\n"
+    target = ETC / "allow-domains.txt"        # administrator's list: the only one that can lift a block
     log_event(f"{host} put on the allow list by you")
-    with open(folder / "allow-domains.txt", "a") as out:
-        out.write(f"{host}   # allowed by you on {time.strftime('%Y-%m-%d')}\n")
-    print(f"suspcheck: {host} is now in {folder / 'allow-domains.txt'}; it will be logged whenever that hides a sanctions-list hit")
+    try:
+        ETC.mkdir(parents=True, exist_ok=True)
+        with open(target, "a") as out:
+            out.write(line)
+    except OSError:
+        done = subprocess.run(["sudo", "-n", "tee", "-a", str(target)], input=line, text=True, stdout=subprocess.DEVNULL)
+        if done.returncode:
+            print(f"suspcheck: could not write {target}; nothing changed", file=sys.stderr)
+            return 1
+    print(f"suspcheck: {host} is now in {target}; it will be logged whenever that hides a block")
     return 0
 
 
