@@ -137,10 +137,11 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.run_tool(folder, "hook").returncode, 1)              # changed files are asked about again
 
     def test_connecting_paru_keeps_a_users_own_command(self):
-        text = s.paru_config("[options]\nBottomUp\n")
-        self.assertIn("PreBuildCommand = " + s.PARU_COMMAND, text)
+        text = s.paru_config("[options]\nBottomUp\n[bin]\nSudo = doas\n")
+        self.assertIn("[bin]\nPreBuildCommand = " + s.PARU_COMMAND, text)     # paru reads it only there
+        self.assertIn("[bin]\nPreBuildCommand = ", s.paru_config("[options]\n"))
         self.assertEqual(s.paru_config(text), text)
-        chained = s.paru_config("[options]\nPreBuildCommand = echo $PKGBASE\n")
+        chained = s.paru_config("[bin]\nPreBuildCommand = echo $PKGBASE\n")
         self.assertIn("suspcheck hook && { echo $PKGBASE; }", chained)
 
 

@@ -603,6 +603,7 @@ def check(folder, quiet=False):
     if permanent.is_file() and permanent.read_text() == key or base in ENV("SUSPCHECK_ALLOW", "").split():
         if level != "pass":
             print(f"suspcheck: {base}: allowed by you although it scores {findings.score()}", file=sys.stderr)
+            quiet = True
         level = "pass"
         findings.items.clear()
     if level != "pass" or not quiet and findings.items:
@@ -723,11 +724,11 @@ def paru_config(text):
     if old:
         line = f"PreBuildCommand = suspcheck hook && {{ {old.group(1).rstrip().rstrip(';')}; }}"
         return text[:old.start()] + line + text[old.end():]
-    options = re.search(r"^\[options\][ \t]*$", text, re.M)
+    section = re.search(r"^\[bin\][ \t]*$", text, re.M)
     line = f"PreBuildCommand = {PARU_COMMAND}\n"
-    if options:
-        return text[:options.end()] + "\n" + line + text[options.end():].lstrip("\n")
-    return text + ("\n" if text and not text.endswith("\n") else "") + "[options]\n" + line
+    if section:
+        return text[:section.end()] + "\n" + line + text[section.end():].lstrip("\n")
+    return text + ("\n" if text and not text.endswith("\n") else "") + "[bin]\n" + line
 
 
 def yay_major():
