@@ -1,0 +1,9 @@
+[Unit]
+Description=Connect suspcheck to paru and yay for this user
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/suspcheck setup
+
+[Install]
+WantedBy=default.target

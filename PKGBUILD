@@ -1,57 +1,35 @@
-# Maintainer: tak_0
-pkgname=suscheck
-pkgver=1.0.0.1
-pkgrel=3.1
-pkgdesc="A script for makepkg/paru to warn about maintainers from countries you can find suspicious. This is not discriminating, but rather information giving tool,that allows to add to a list some domains or locations that you find suspicious for your reasons."
+# Maintainer: tak_0 <200241398+tak0dan@users.noreply.github.com>
+pkgname=suspcheck
+pkgver=2.0.0
+pkgrel=1
+pkgdesc="Checks AUR packages for malware patterns, known bad hosts and sanctioned sources before paru or yay builds them"
 arch=('any')
-license=('GPL')
-depends=('bash' 'jq' 'git' 'curl')
+url="https://github.com/tak0dan/suspcheck"
+license=('GPL-3.0-or-later')
+depends=('python' 'git' 'pacman')
+optdepends=('paru: checked through PreBuildCommand' 'yay: checked through its AURPreInstall hook (yay 13)')
+replaces=('suscheck')
+conflicts=('suscheck')
+backup=('etc/suspcheck/suspcheck.conf')
+install=suspcheck.install
+source=("$pkgname::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
 
-
-source=("suspcheck.sh" "suscheck.sh" "makepkg.wrapper.sh"
-        "suspcheck-blocked-locations.txt"
-        "suspcheck-denylist.txt"
-        "suspcheck-blocked-domains.txt"
-         "index.json" "suscheck-data.tar.gz")
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
-
-prepare() {
-    # Ensure paru exists
-    if ! command -v paru &>/dev/null; then
-        echo "📦 paru not found. Installing..."
-        sudo pacman -S --needed base-devel --noconfirm
-        (git clone https://aur.archlinux.org/paru.git && cd paru && makepkg -si --noconfirm)
-    fi
-
-    # Move real makepkg if it exists and makepkg.real does not
-    if [[ -f /usr/bin/makepkg && ! -f /usr/bin/makepkg.real ]]; then
-        sudo mv /usr/bin/makepkg /usr/bin/makepkg.real
-    fi
-    tar czf suscheck-data.tar.gz -C suscheck-data .
-
+check() {
+  cd "$pkgname"
+  python3 -m unittest discover -s tests
 }
 
 package() {
-    # Install wrapper first
-    install -Dm755 makepkg.wrapper.sh "$pkgdir/usr/local/bin/makepkg"
-
-    # install restoring script
-    #install -Dm755 suspcheck-uninstall.sh "$pkgdir/usr/local/bin/suspcheck-uninstall"
-
-    # Install sus-check script
-    install -Dm755 suspcheck.sh "$pkgdir/usr/local/bin/suspcheck.sh"
-
-    # Install suscheck DB maintaining script
-    install -Dm755 suscheck.sh "$pkgdir/usr/local/bin/suscheck.sh"
-
-    # Install supporting files
-    mkdir -p "$pkgdir/usr/local/etc"
-    cp -f suspcheck-blocked-locations.txt "$pkgdir/usr/local/etc/"
-    cp -f suspcheck-denylist.txt "$pkgdir/usr/local/etc/"
-    cp -f suspcheck-blocked-domains.txt "$pkgdir/usr/local/etc/"
-
-    # Ensure subdirectory exists before untar
-    mkdir -p "$pkgdir/usr/local/etc/suscheck-data"
-    tar xzf suscheck-data.tar.gz -C "$pkgdir/usr/local/etc/suscheck-data"
+  cd "$pkgname"
+  install -Dm755 suspcheck "$pkgdir/usr/bin/suspcheck"
+  ln -s suspcheck "$pkgdir/usr/bin/suspcheck-makepkg"
+  install -Dm644 -t "$pkgdir/usr/share/suspcheck" data/*.txt
+  install -Dm644 suspcheck.conf "$pkgdir/etc/suspcheck/suspcheck.conf"
+  install -Dm644 suspcheck.hook "$pkgdir/usr/share/libalpm/hooks/90-suspcheck.hook"
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" systemd/suspcheck-update.{service,timer}
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/user" systemd/suspcheck-setup.service
+  install -d "$pkgdir/usr/lib/systemd/system/timers.target.wants" "$pkgdir/usr/lib/systemd/user/default.target.wants"
+  ln -s ../suspcheck-update.timer "$pkgdir/usr/lib/systemd/system/timers.target.wants/"
+  ln -s ../suspcheck-setup.service "$pkgdir/usr/lib/systemd/user/default.target.wants/"
 }
-

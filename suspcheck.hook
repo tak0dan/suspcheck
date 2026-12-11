@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = paru
+Target = paru-bin
+Target = paru-git
+Target = suspcheck
+
+[Action]
+Description = Connecting suspcheck to paru...
+When = PostTransaction
+Exec = /usr/bin/suspcheck setup --system

@@ -1,0 +1,4 @@
+# AUR package names that were created to ship malware (July 2025, CHAOS RAT; removed by Arch)
+librewolf-fix-bin
+firefox-patch-bin
+zen-browser-patched-bin

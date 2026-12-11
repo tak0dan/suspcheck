@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the suspcheck threat lists
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/suspcheck update
+Nice=10

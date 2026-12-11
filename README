@@ -1,5 +1,40 @@
-## Rationale
+suspcheck: look at an AUR package before it runs on your computer
+=================================================================
 
+An AUR package is a shell script that runs with your account (and, in its install script, as root). suspcheck reads it
+before paru or yay builds it, says what it found and why, and stops what looks like malware.
+
+How it is connected
+  paru    PreBuildCommand = suspcheck hook      (/etc/paru.conf, added by the package; your own command is kept)
+  yay 13  AURPreInstall hook                    (~/.config/yay/init.lua, added at login by `suspcheck setup`)
+  older yay, or by hand: yay --save --makepkg /usr/bin/suspcheck-makepkg   (checks before every makepkg call)
+
+What it looks at
+  * patterns in PKGBUILD, install scripts, hooks, shipped scripts and patches: download-and-run, decode-and-run, remote
+    shells, key/wallet/browser files, autostart, paste/webhook/onion/raw-IP addresses, hidden or encoded commands,
+    package managers run from an install script, npm packages used by real campaigns, compiled files in the repository,
+    unverified downloads;
+  * the AUR: orphaned, brand new, changed hands, look-alike names, your denied maintainers;
+  * what changed since you last built it: a new JavaScript tool, a new install script, a committer never seen before;
+  * threat lists: URLhaus, HaGeZi TIF, Phishing.Database, Arch's list of hijacked packages;
+  * sanctions: website and e-mail addresses of OFAC SDN and UK Sanctions List entries, plus the domains you chose.
+
+Verdicts: ok / ASK FIRST (y/N) / BLOCKED (type the package name to build anyway). With nobody to ask, ASK FIRST and BLOCKED
+do not build. `suspcheck allow NAME` accepts a package as it is; any change to its files asks again.
+
+Commands: hook, check DIR, pkg NAME (with AUR dependencies, nothing is built), installed (audit what you have), update,
+allow, setup, status. Settings: /etc/suspcheck/ and ~/.config/suspcheck/ (suspcheck.conf and the *.txt lists).
+
+Limits: it reads files, it does not run them. A clean result is not proof; malware inside the downloaded source of an
+otherwise ordinary package is not seen. Read the PKGBUILD.
+
+Threat lists are downloaded to your computer, not shipped with the package, and keep their own terms:
+  URLhaus filter (malware-filter, CC0 data) · HaGeZi DNS blocklists (GPL-3.0) · Phishing.Database (MIT)
+  OFAC SDN list (US government, public domain) · UK Sanctions List (Open Government Licence v3)
+  AUR metadata and the hijacked-package list (Arch Linux)
+
+Rationale of the jurisdiction layer
+-----------------------------------
 This project does **not** blacklist on nationality or ethnicity.
 It implements a *jurisdiction- and sanctions-aware supply chain risk filter*
 for AUR and makepkg.
@@ -17,7 +52,7 @@ censorship, aggressive wars, or support of Russia’s aggression.
 This tool is a *heuristic*. It warns users if packages are maintained or
 sourced from high-risk jurisdictions.
 Users can override, edit, or disable lists as they see fit by adding or
-removing data in /usr/local/etc/.
+removing data in /etc/suspcheck/.
 
 Also, this list only sends warnings and those packages can still be installed.
 Again, this is not a censorship tool, this is an information providing tool if
@@ -27,3 +62,8 @@ from maintainers working on any of them.
 I believe - it is quite important to be aknowledged about certain data about
 maintainer of the package you are installing and be able to filter or control
 your packages.
+
+Sanctions entries and the domains listed above only ASK (setting `jurisdiction = warn | confirm | block`). The location of a
+GitHub profile is mentioned and never blocks. Nobody is judged by name, nationality or ethnicity.
+
+License: GPL-3.0-or-later.

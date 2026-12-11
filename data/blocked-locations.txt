@@ -1,4 +1,4 @@
-# Russia
+# Places: a GitHub profile naming one is mentioned (information only, never blocks).
 Moscow
 Saint Petersburg
 Novosibirsk
@@ -19,29 +19,21 @@ Krasnodar
 Tolyatti
 Izhevsk
 Barnaul
-
-# China
 Beijing
 Shanghai
 Shenzhen
 Guangzhou
 Chengdu
-
-# Belarus
 Minsk
 Gomel
 Mogilev
 Vitebsk
 Grodno
-
-# Iran
 Tehran
 Mashhad
 Isfahan
 Tabriz
 Shiraz
-
-# Palestine
 Gaza City
 Hebron
 Nablus

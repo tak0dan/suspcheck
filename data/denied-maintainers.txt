@@ -1,0 +1,1 @@
+# AUR account names you never build packages from.

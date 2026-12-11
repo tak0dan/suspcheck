@@ -1,0 +1,5 @@
+# npm packages that carried the payload of AUR campaigns (public incident reports, 2026)
+atomic-lockfile
+js-digest
+lockfile-js
+nextfile-js

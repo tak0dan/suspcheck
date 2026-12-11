@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""suspcheck: look at an AUR package before it runs on your computer.
+
+  suspcheck hook                 check the PKGBUILD folder you are in (paru/yay run this before building)
+  suspcheck check [DIR]          the same for any folder
+  suspcheck pkg NAME...          download NAME (and its AUR dependencies) and check them without building
+  suspcheck installed            check the foreign packages already installed against the incident lists
+  suspcheck update               refresh the threat lists
+  suspcheck allow PKGBASE        accept the files of PKGBASE as they are now (asked again when they change)
+  suspcheck setup [--system]     connect suspcheck to paru and yay
+  suspcheck status               which lists are loaded and how the helpers are connected
+
+Exit status: 0 go on, 1 blocked. SUSPCHECK_ALLOW="pkgbase ..." lets named packages through once.
+"""
+import csv
+import gzip
+import hashlib
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+ENV = os.environ.get
+SHARE = pathlib.Path(ENV("SUSPCHECK_SHARE", "/usr/share/suspcheck"))
+if not SHARE.is_dir():
+    SHARE = pathlib.Path(__file__).resolve().parent / "data"
+ETC = pathlib.Path(ENV("SUSPCHECK_ETC", "/etc/suspcheck"))
+SYSTEM = pathlib.Path(ENV("SUSPCHECK_SYSTEM", "/var/lib/suspcheck"))
+USER = pathlib.Path(ENV("SUSPCHECK_USER", os.path.join(ENV("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "suspcheck")))
+AUR = ENV("SUSPCHECK_AUR", "https://aur.archlinux.org")
+DAY = 86400
+
+# ---------------------------------------------------------------- threat lists -------------------------------------------
+# name: (url, parser, least number of entries for the download to be believed)
+FEEDS = {
+    "malware-urlhaus": ("https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains.txt", "hosts", 500),
+    "malware-hagezi": ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt", "hosts", 20000),
+    "phishing": ("https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt", "hosts", 20000),
+    "sanctions-ofac": ("https://www.treasury.gov/ofac/downloads/sdn.csv", "ofac", 100),
+    "sanctions-uk": ("https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.csv", "uk", 100),
+    "aur-incidents": ("https://md.archlinux.org/s/SxbqukK6IA/download", "names", 200),
+    "aur-meta": (AUR + "/packages-meta-v1.json.gz", "meta", 20000),
+}
+# hosts that serve everybody: a list entry for one of them (or for a name under it) says nothing about a package
+SHARED = set("""github.com githubusercontent.com github.io gitlab.com gitlab.io codeberg.org sourceforge.net sr.ht bitbucket.org
+gnu.org kernel.org archlinux.org debian.org freedesktop.org gnome.org kde.org apache.org python.org pythonhosted.org pypi.org
+npmjs.org npmjs.com crates.io golang.org google.com googleapis.com mozilla.org microsoft.com apple.com amazonaws.com
+cloudfront.net cloudflare.com facebook.com twitter.com x.com t.me youtube.com instagram.com linkedin.com wikipedia.org""".split())
+MAILPROVIDERS = set("gmail.com outlook.com hotmail.com yahoo.com proton.me protonmail.com icloud.com aol.com live.com gmx.de gmx.net".split())
+
+
+def parse_feed(kind, text):
+    out = set()
+    if kind == "hosts":
+        for line in text.splitlines():
+            line = line.split("#")[0].strip().lower()
+            if line and not line.startswith("!"):
+                name = line.split()[-1].lstrip("*.")
+                if "." in name and re.fullmatch(r"[a-z0-9._-]+", name):
+                    out.add(name)
+    elif kind == "ofac":
+        for web in re.findall(r"Website ([A-Za-z0-9./:_-]+)", text):
+            out.add(host_of(web))
+        out.update(m.lower().rstrip(".") for m in re.findall(r"Email Address ([\w.+-]+@[\w.-]+)", text))
+    elif kind == "uk":
+        lines = text.splitlines()
+        start = next((i for i, l in enumerate(lines) if l.startswith("Last Updated")), None)
+        if start is not None:
+            for row in csv.DictReader(lines[start:]):
+                for web in re.split(r"[\s,;|]+", row.get("Website") or ""):
+                    if "." in web and "@" not in web:
+                        out.add(host_of(web))
+                for mail in re.findall(r"[\w.+-]+@[\w.-]+\.\w+", row.get("Email address") or ""):
+                    out.add(mail.lower())
+    elif kind == "names":
+        out.update(l.strip() for l in text.splitlines() if re.fullmatch(r"[a-z0-9][a-z0-9@._+-]{1,80}", l.strip()))
+    return {x for x in out if x and x not in SHARED}
+
+
+def host_of(url):
+    url = url.strip().strip("./").lower()
+    host = urllib.parse.urlsplit(url if "//" in url else "//" + url).hostname or ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def fetch(url, limit=120_000_000, timeout=60):
+    request = urllib.request.Request(url, headers={"User-Agent": "suspcheck/2"})
+    with urllib.request.urlopen(request, timeout=timeout) as reply:
+        data = reply.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("larger than expected")
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.GzipFile(fileobj=io.BytesIO(data)).read(limit * 3)
+    return data.decode("utf-8", "replace")
+
+
+def writable_state():
+    for folder in (SYSTEM, USER):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if os.access(folder, os.W_OK):
+                return folder
+        except OSError:
+            pass
+    return USER
+
+
+def update(quiet=False, only=None):
+    """Download the lists. A failed or implausibly small download keeps the previous copy."""
+    folder = writable_state() / "feeds"
+    folder.mkdir(parents=True, exist_ok=True)
+    failed = []
+    for name, (url, kind, least) in FEEDS.items():
+        if only and name not in only:
+            continue
+        try:
+            text = fetch(url)
+            if kind == "meta":
+                packages = {p["Name"]: p.get("NumVotes", 0) for p in json.loads(text)}
+                entries, content = len(packages), json.dumps({k: v for k, v in packages.items() if v >= 20})
+            else:
+                values = parse_feed(kind, text)
+                entries, content = len(values), "\n".join(sorted(values))
+            if entries < least:
+                raise ValueError(f"only {entries} entries")
+            temp = folder / f".{name}.{os.getpid()}"
+            temp.write_text(content)
+            temp.chmod(0o644)
+            os.replace(temp, folder / name)
+            if not quiet:
+                print(f"  {name}: {entries} entries")
+        except Exception as error:
+            failed.append(name)
+            if not quiet:
+                print(f"  {name}: not updated ({error})")
+    (folder / ".stamp").write_text(str(int(time.time())))
+    return failed
+
+
+def feed_path(name):
+    found = [f / "feeds" / name for f in (SYSTEM, USER) if (f / "feeds" / name).is_file()]
+    return max(found, key=lambda p: p.stat().st_mtime) if found else None
+
+
+def feed_set(name):
+    path = feed_path(name)
+    return set(path.read_text().split("\n")) - {""} if path else set()
+
+
+def lines_of(*paths):
+    out = []
+    for path in paths:
+        try:
+            out += [l.split("#")[0].strip() for l in path.read_text().splitlines()]
+        except OSError:
+            pass
+    return [l for l in out if l]
+
+
+def local_list(name):
+    """Packaged list, then the administrator's and the user's additions; a line '!entry' takes an entry out again."""
+    config = pathlib.Path(ENV("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))) / "suspcheck"
+    values = lines_of(SHARE / name, ETC / name, config / name)
+    removed = {v[1:] for v in values if v.startswith("!")}
+    return [v for v in values if not v.startswith("!") and v not in removed]
+
+
+def settings():
+    out = {"jurisdiction": "confirm", "github_location": "yes", "online": "yes", "block_score": "60", "confirm_score": "30"}
+    config = pathlib.Path(ENV("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))) / "suspcheck"
+    for line in lines_of(ETC / "suspcheck.conf", config / "suspcheck.conf"):
+        key, _, value = line.partition("=")
+        if key.strip() in out:
+            out[key.strip()] = value.strip()
+    return out
+
+
+def listed(host, entries):
+    """The host, or a parent domain of it, is in the list (shared hosting never counts)."""
+    parts = host.split(".")
+    if any(".".join(parts[i:]) in SHARED for i in range(len(parts) - 1)):
+        return None
+    for i in range(len(parts) - 1):
+        name = ".".join(parts[i:])
+        if name in entries:
+            return name
+    return None
+
+
+# ---------------------------------------------------------------- patterns -------------------------------------------------
+SHELLS = r"(?:ba|z|da|k)?sh|python[23]?|perl|ruby|node|php"
+# id, score, where ('all' scripts, 'hook' = .install and pacman hooks, 'build' = PKGBUILD), pattern, explanation
+RULES = [
+    ("pipe-to-shell", 100, "all", rf"\b(curl|wget|fetch)\b[^|;&]*\|\s*(sudo\s+)?({SHELLS})\b(?!\s+-m\s+json)", "downloads a script and runs it at once"),
+    ("shell-from-download", 100, "all", rf"\b({SHELLS}|source|eval|\.)\s+(<\(\s*|\"?\$\(\s*)(curl|wget)\b", "runs whatever a server sends"),
+    ("decode-and-run", 100, "all", rf"(base64\s+(-\w*d\w*|--decode)|xxd\s+-\w*r|openssl\s+(enc|base64)\s[^|]*-d|rev\b|tr\s+'?[A-Za-z]-[A-Za-z])[^;&\n]*\|\s*(sudo\s+)?({SHELLS})\b", "decodes hidden text and runs it"),
+    ("eval-decoded", 100, "all", r"\beval\b[^\n]*(base64\s+(-d|--decode)|xxd\s+-r|\bprintf\s+['\"]?\\x)", "evaluates hidden text"),
+    ("reverse-shell", 100, "all", r"/dev/(tcp|udp)/|\bn(c|cat)\b[^\n]*\s-e\s|\bsocat\b[^\n]*\bexec:", "opens a remote shell"),
+    ("preload-rootkit", 100, "all", r"/etc/ld\.so\.preload", "forces a library into every program"),
+    ("kernel-implant", 60, "all", r"\bbpftool\s+prog\s+(load|attach)|\b(insmod|modprobe)\s+\S*(/tmp|\$HOME|/dev/shm)", "loads code into the kernel"),
+    ("secrets-access", 60, "all", r"(\$HOME|~|/home/[^/\s]+|/root)/\.(ssh/(id_|authorized_keys|known_hosts)|aws/credentials|gnupg|npmrc|docker/config\.json|kube/config|config/(discord|Slack|google-chrome|chromium|BraveSoftware)|mozilla/firefox)|\bwallet\.dat\b|\bLogin Data\b|\bcookies\.sqlite\b", "touches keys, tokens, browser or wallet files"),
+    ("paste-or-hook-url", 60, "all", r"https?://([\w.-]*\.)?(pastebin\.com|paste\.ee|hastebin\.com|temp\.sh|transfer\.sh|0x0\.st|file\.io|anonfiles\.com|gofile\.io|bit\.ly|tinyurl\.com|is\.gd|ngrok(-free)?\.(io|app)|trycloudflare\.com|webhook\.site|requestbin\.com|oastify\.com)\b|discord(app)?\.com/api/webhooks|api\.telegram\.org/bot", "uses a paste, shortener, tunnel or webhook address"),
+    ("onion-or-raw-ip", 60, "all", r"[a-z2-7]{16,56}\.onion\b|\b(https?|ftp)://(?!127\.|0\.0\.0\.0|10\.|192\.168\.|1\.1\.1\.1|8\.8\.8\.8)(\d{1,3}\.){3}\d{1,3}", "contacts a hidden service or a bare IP address"),
+    ("command-in-quotes", 60, "all", r"\b(c['\"\\]{1,2}u['\"\\]{0,2}r['\"\\]{0,2}l|w['\"\\]{1,2}g['\"\\]{0,2}e['\"\\]{0,2}t|b['\"\\]{1,2}a['\"\\]{0,2}s['\"\\]{0,2}h|e['\"\\]{1,2}v['\"\\]{0,2}a['\"\\]{0,2}l)\b|\$\{IFS\}[^\n]*\|", "writes a command in pieces so that nobody reads it"),
+    ("hex-blob", 40, "all", r"(\\x[0-9a-fA-F]{2}){12,}|(\\[0-7]{3}){12,}", "contains escaped binary text"),
+    ("base64-blob", 30, "all", r"(?<![A-Za-z0-9+/=_-])(?=[A-Za-z0-9+/]*[g-zG-Z+])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9+/=_-])", "contains a long encoded block"),
+    ("sudo-in-build", 60, "build", r"(^|[;&|]\s*)(sudo|doas|pkexec)\s", "asks for root while building"),
+    ("home-write", 60, "all", r"(>>?|\btee\b(\s+-a)?|\b(cp|mv|install|ln)\b[^\n]*)\s+[\"']?(\$HOME|~|\$\{HOME\}|/home/\w+|/root)/\.(bashrc|zshrc|profile|bash_profile|config/(autostart|systemd))", "plants itself in a home directory"),
+    ("startup-write", 60, "hook", r"(>>?|\btee\b)\s*[\"']?/etc/(profile|profile\.d/|bash\.bashrc|crontab|cron\.|rc\.local)|\bcrontab\s+-", "makes itself start by itself"),
+    ("hook-download", 60, "hook", r"\b(curl|wget|git\s+clone)\b", "downloads from the internet while installing, as root"),
+    ("hook-package-manager", 100, "hook", r"\b(npm|bun|pnpm|yarn|pip|pipx|cargo|gem|go)\s+(install|add|i|x)\b|\b(npx|bunx|uvx)\s", "installs more software while installing, as root"),
+    ("hook-enable-service", 20, "hook", r"\bsystemctl\s+(--now\s+)?enable\b|\bsystemctl\s+start\b", "turns a service on without asking"),
+    ("build-download", 20, "build", r"^\s*(curl|wget)\s", "downloads outside the checked source list"),
+]
+SCRIPT_NAMES = re.compile(r"(^PKGBUILD$|\.install$|\.hook$|\.sh$|\.bash$|\.service$|\.timer$|\.desktop$|\.py$|\.js$|\.pl$|\.patch$|\.diff$|\.conf$|\.rules$)")
+
+
+class Findings:
+    def __init__(self):
+        self.items = {}
+
+    def add(self, ident, score, text, where="", kind="malware"):
+        if ident not in self.items:
+            self.items[ident] = {"id": ident, "score": score, "text": text, "where": where, "kind": kind}
+
+    def score(self, kind=None):
+        return sum(f["score"] for f in self.items.values() if kind in (None, f["kind"]))
+
+
+def logical_lines(text, patch=False):
+    """(line number, text) with continuation lines joined and comment lines dropped; of a patch only what it adds."""
+    held, start = "", 0
+    for number, line in enumerate(text.splitlines(), 1):
+        if patch:
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            line = line[1:]
+        if line.lstrip().startswith("#"):
+            continue
+        start = start or number
+        if line.endswith("\\"):
+            held += line[:-1]
+            continue
+        yield start, held + line
+        held, start = "", 0
+    if held:
+        yield start, held
+
+
+def package_files(folder):
+    """The files of the AUR repository itself: tracked by git where there is git, else the top level (never src/ and pkg/)."""
+    folder = pathlib.Path(folder)
+    try:
+        done = subprocess.run(["git", "-c", "core.fsmonitor=", "-C", str(folder), "ls-files", "-z"], capture_output=True, timeout=30)
+        names = [n for n in done.stdout.decode("utf-8", "replace").split("\0") if n] if done.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        names = []
+    if "PKGBUILD" not in names:
+        names = [p.name for p in folder.iterdir() if p.is_file() and not re.search(r"\.(pkg\.tar|src\.tar)", p.name)
+                 and (SCRIPT_NAMES.search(p.name) or p.name == ".SRCINFO" or p.stat().st_size < 200_000)]
+    out = {}
+    for name in sorted(names)[:400]:
+        path = folder / name
+        if path.is_file() and not path.is_symlink():
+            with open(path, "rb") as f:
+                out[name] = f.read(1_000_000)
+        elif path.is_symlink() and not str(path.resolve()).startswith(str(folder.resolve()) + os.sep):
+            out[name] = b"\0symlink out of the package"
+    return out
+
+
+def digest(files):
+    h = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        h.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    return h.hexdigest()
+
+
+def array(text, name):
+    values = []
+    for body in re.findall(rf"^{name}(?:_\w+)?\+?=\((.*?)\)", text, re.M | re.S):
+        values += [v.strip("'\"") for v in re.findall(r"\"[^\"]*\"|'[^']*'|[^\s'\"()]+", re.sub(r"(?m)#.*$", "", body))]
+    return values
+
+
+def analyse(files, findings):
+    """Everything that can be read from the files alone."""
+    for name, data in files.items():
+        if data.startswith(b"\x7fELF") or data.startswith(b"MZ"):
+            findings.add("binary-in-repo", 60, "ships a compiled program inside the package repository", name)
+            continue
+        if data.startswith(b"\0symlink"):
+            findings.add("escaping-symlink", 60, "has a link that points outside the package", name)
+            continue
+        text = data.decode("utf-8", "replace")
+        if not (SCRIPT_NAMES.search(name) or text.startswith("#!")) or name == ".SRCINFO":
+            continue
+        hook = name.endswith((".install", ".hook"))
+        patch = name.endswith((".patch", ".diff"))
+        for number, line in logical_lines(text, patch):
+            for ident, score, where, pattern, explanation in RULES:
+                if where == "hook" and not hook or where == "build" and name != "PKGBUILD":
+                    continue
+                if where == "hook" and re.match(r"\s*(echo|printf|msg2?|note)\b", line) and not re.search(r"\$\(|`|[|;&>]", re.sub(r"'[^']*'|\"[^\"$`]*\"", "", line)):
+                    continue          # an install message that only tells the user what to type
+                if ident == "onion-or-raw-ip" and re.match(r"\s*(url=|url = )", line):
+                    continue
+                if re.search(pattern, line):
+                    if patch:
+                        score = score if score >= 100 else score // 2
+                    findings.add(ident, score, explanation, f"{name}:{number}: {line.strip()[:120]}")
+    pkgbuild = files.get("PKGBUILD", b"").decode("utf-8", "replace")
+    names = {n for n in re.findall(r"^pkg(?:name|base)=[\"']?([\w@.+-]+)", pkgbuild, re.M)} | set(array(pkgbuild, "pkgname"))
+    iocs = set(local_list("malicious-npm.txt"))
+    for name, data in files.items():
+        text = data.decode("utf-8", "replace")
+        for number, line in logical_lines(text, name.endswith((".patch", ".diff"))):
+            match = re.search(r"\b(npm|bun|pnpm|yarn)\s+(?:install|add|i)\b(.*)", line)
+            words = []
+            if match:
+                words = re.split(r"[\s;&|]+", match.group(2))
+            bad = [w for w in words if w.split("@")[0] in iocs]
+            if bad or any(re.search(rf"[\"'/]{re.escape(i)}[\"'/@]", line) for i in iocs):
+                findings.add("known-malware-dependency", 100, "pulls in a package used by a real AUR malware campaign", f"{name}:{number}: {line.strip()[:120]}")
+            literal = [w for w in words if re.fullmatch(r"(@[a-z0-9-]+/)?[a-z][a-z0-9._-]{2,}(@[\w.^~-]+)?", w)
+                       and not any(w.split("@")[0] in n or n.removesuffix("-bin").removesuffix("-git") in w for n in names)]
+            if literal and (name == "PKGBUILD" or name.endswith(".install")):
+                findings.add("extra-npm-package", 60, f"installs another JavaScript package: {', '.join(literal[:3])}", f"{name}:{number}: {line.strip()[:120]}")
+    for entry in local_list("compromised-packages.txt"):
+        if entry in names:
+            findings.add("known-bad-package", 100, f"{entry} is a name that was used to ship malware", "PKGBUILD")
+    sources = array(pkgbuild, "source")
+    sums = []
+    for kind in ("sha256sums", "sha512sums", "b2sums", "sha1sums", "md5sums", "sha384sums", "sha224sums"):
+        sums = array(pkgbuild, kind)
+        if sums:
+            break
+    for index, source in enumerate(sources):
+        target = source.split("::", 1)[-1]
+        if target.startswith(("http://", "ftp://")):
+            findings.add("unencrypted-source", 5, "downloads a source without encryption", target[:120])
+        if "://" in target and not re.match(r"(git|svn|hg|bzr)(\+\w+)?://", target) and index < len(sums) and sums[index] == "SKIP" \
+                and not re.search(r"\.(sig|asc|sign|gpg)(\?|$)", target):
+            findings.add("unverified-source", 20, "does not verify a downloaded file (checksum SKIP)", target[:120])
+    return names, pkgbuild
+
+
+def addresses(files):
+    """Every host and e-mail address the package refers to, with the place it was found."""
+    hosts, mails = {}, {}
+    for name, data in files.items():
+        if data.startswith((b"\x7fELF", b"MZ")) or not (SCRIPT_NAMES.search(name) or name == ".SRCINFO" or data.startswith(b"#!")):
+            continue          # a link in a licence or a manual is not something the package fetches
+        for number, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+            for url in re.findall(r"\b(?:https?|ftp|git(?:\+\w+)?|ssh|wss?)://[^\s\"'()<>|`]+", line):
+                host = host_of(url.split("+", 1)[-1] if url.startswith("git+") else url)
+                if "." in host and "$" not in host:
+                    hosts.setdefault(host, f"{name}:{number}")
+            for mail in re.findall(r"[\w.+-]+(?:@| at | \[at\] )[\w-]+(?:(?:\.| dot )[\w-]+)+", line):
+                mail = re.sub(r" \[?at\]? ", "@", mail).replace(" dot ", ".").lower()
+                if "@" in mail:
+                    mails.setdefault(mail, f"{name}:{number}")
+    return hosts, mails
+
+
+def check_addresses(files, findings, config):
+    hosts, mails = addresses(files)
+    allowed = set(local_list("allow-domains.txt"))
+    malware = [(n, feed_set(n)) for n in ("malware-urlhaus", "malware-hagezi", "phishing")]
+    malware.append(("your list", set(local_list("malware-domains.txt"))))
+    sanctions = feed_set("sanctions-ofac") | feed_set("sanctions-uk")
+    blocked = local_list("blocked-domains.txt")
+    suffixes = [b for b in blocked if b.startswith(".")]
+    exact = {b for b in blocked if not b.startswith(".")}
+    for host, where in hosts.items():
+        if listed(host, allowed):
+            continue
+        for list_name, entries in malware:
+            if listed(host, entries):
+                findings.add(f"bad-host:{host}", 100, f"{host} is on a malware or phishing list ({list_name})", where)
+                break
+        if listed(host, sanctions):
+            findings.add(f"sanctioned:{host}", 60, f"{host} belongs to an entry of an official sanctions list", where, "jurisdiction")
+        elif listed(host, exact) or any(host.endswith(s) for s in suffixes):
+            findings.add(f"jurisdiction:{host}", 30, f"{host} is in a domain you chose to be asked about", where, "jurisdiction")
+    for mail, where in mails.items():
+        domain = mail.split("@", 1)[1]
+        if mail in sanctions or domain not in MAILPROVIDERS and listed(domain, sanctions):
+            findings.add(f"sanctioned:{mail}", 60, f"{mail} is on an official sanctions list", where, "jurisdiction")
+        elif listed(domain, exact) or any(domain.endswith(s) for s in suffixes):
+            findings.add(f"jurisdiction:{mail}", 30, f"{mail} is at a domain you chose to be asked about", where, "jurisdiction")
+
+
+def github_locations(files, findings):
+    """The public profile location of a GitHub account the sources come from (information only)."""
+    places = local_list("blocked-locations.txt")
+    owners = []
+    for source in array(files.get("PKGBUILD", b"").decode("utf-8", "replace"), "source"):
+        match = re.search(r"github\.com[/:]([A-Za-z0-9-]+)/", source)
+        if match and match.group(1) not in owners:
+            owners.append(match.group(1))
+    cache = USER / "github"
+    for owner in owners[:3]:
+        saved = cache / owner
+        try:
+            if saved.is_file() and time.time() - saved.stat().st_mtime < 30 * DAY:
+                location = saved.read_text()
+            else:
+                location = json.loads(fetch(f"https://api.github.com/users/{owner}", 100_000, 5)).get("location") or ""
+                cache.mkdir(parents=True, exist_ok=True)
+                saved.write_text(location)
+        except Exception:
+            continue
+        for place in places:
+            if re.search(rf"\b{re.escape(place)}\b", location, re.I):
+                findings.add(f"location:{owner}", 10, f"the GitHub account {owner} gives the location '{location[:60]}'", "source", "jurisdiction")
+
+
+# ---------------------------------------------------------------- the AUR and history --------------------------------------
+def one_edit(a, b):
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    i = next((i for i in range(len(a)) if a[i] != b[i]), len(a))
+    if len(a) == len(b):
+        return a[i + 1:] == b[i + 1:] or a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:]
+    return a[i:] == b[i + 1:]
+
+
+def aur_info(base):
+    query = urllib.parse.urlencode([("arg[]", base)])
+    return json.loads(fetch(f"{AUR}/rpc/v5/info?{query}", 2_000_000, 8)).get("results", [])
+
+
+def load_state(base):
+    try:
+        return json.loads((USER / "state" / f"{base}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(base, data):
+    (USER / "state").mkdir(parents=True, exist_ok=True)
+    (USER / "state" / f"{base}.json").write_text(json.dumps(data))
+
+
+def check_reputation(base, findings, config, state):
+    info = None
+    if config["online"] == "yes":
+        try:
+            results = aur_info(base)
+            info = results[0] if results else None
+        except Exception:
+            findings.add("no-metadata", 0, "the AUR could not be asked about this package", base)
+    popular = {}
+    path = feed_path("aur-meta")
+    if path:
+        popular = json.loads(path.read_text())
+    if info:
+        maintainer, votes = info.get("Maintainer"), info.get("NumVotes", 0)
+        if not maintainer:
+            findings.add("orphan", 20, "has no maintainer at the moment", base)
+        if time.time() - info.get("FirstSubmitted", 0) < 30 * DAY and votes < 5:
+            findings.add("brand-new", 20, "was added to the AUR less than a month ago and nearly nobody has voted for it", base)
+        if state.get("maintainer") and maintainer and state["maintainer"] != maintainer:
+            findings.add("maintainer-changed", 40, f"changed hands since you last built it: {state['maintainer']} -> {maintainer}", base)
+        state["maintainer"] = maintainer
+        denied = set(local_list("denied-maintainers.txt"))
+        for who in [maintainer, info.get("Submitter")] + (info.get("CoMaintainers") or []):
+            if who and who in denied:
+                findings.add("denied-maintainer", 100, f"AUR account {who} is on your deny list", base)
+    else:
+        votes = popular.get(base, 0)
+    young = not info or time.time() - info.get("FirstSubmitted", 0) < 365 * DAY      # an old name is no new impostor
+    if popular and votes < 5 and base not in popular and young:
+        stripped = re.sub(r"(-(fix|fixed|patched|patch|new|plus|latest|updated|bin|git))+$", "", base)
+        twin = next((n for n, v in popular.items() if v >= 50 and len(n) > 4 and one_edit(base, n) and n.rstrip("0123456789") != base.rstrip("0123456789")), None)
+        if twin:
+            findings.add("lookalike-name", 40, f"the name is one letter away from the popular package {twin}", base)
+        elif stripped != base and popular.get(stripped, 0) >= 50 and re.search(r"-(fix|fixed|patched|patch|new|updated)(-|$)", base):
+            findings.add("lookalike-name", 40, f"looks like a 'fixed' copy of the popular package {stripped}", base)
+    if base in feed_set("aur-incidents"):
+        recent = info and info.get("LastModified", 0) < time.mktime((2026, 8, 15, 0, 0, 0, 0, 0, 0))
+        findings.add("incident-list", 60 if recent else 10,
+                     "was hijacked in the 2026 AUR malware campaign" + (" and has not been changed since" if recent else "; changed since"), base)
+    return info
+
+
+def git(folder, *args):
+    done = subprocess.run(["git", "-c", "core.fsmonitor=", "-C", str(folder), *args], capture_output=True, timeout=30)
+    return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else ""
+
+
+def check_history(folder, files, findings, state):
+    """What changed since the version this user accepted last (or since the previous commit)."""
+    if not (pathlib.Path(folder) / ".git").exists():
+        return
+    head = git(folder, "rev-parse", "HEAD")
+    old = state.get("commit") or git(folder, "rev-parse", "-q", "--verify", "HEAD~1")
+    if not old or old == head or not git(folder, "cat-file", "-t", old):
+        return
+    before = git(folder, "show", f"{old}:PKGBUILD")
+    after = files.get("PKGBUILD", b"").decode("utf-8", "replace")
+    tools = {"npm", "bun", "pnpm", "yarn", "nodejs"}
+    added = (set(array(after, "depends") + array(after, "makedepends")) - set(array(before, "depends") + array(before, "makedepends"))) & tools
+    if added and before:
+        findings.add("new-js-tooling", 30, f"suddenly needs {', '.join(sorted(added))}: this is how the 2026 campaign got in", "PKGBUILD")
+    new_hooks = [n for n in files if n.endswith(".install") and not git(folder, "cat-file", "-t", f"{old}:{n}")]
+    if new_hooks and before:
+        findings.add("new-install-script", 20, f"now runs a script as root when installed ({new_hooks[0]})", new_hooks[0])
+    authors = set(git(folder, "log", "--format=%ae", old).split())
+    recent = set(git(folder, "log", "--format=%ae", f"{old}..HEAD").split())
+    if authors and recent - authors:
+        findings.add("new-committer", 20 if state.get("commit") else 10, f"was changed by someone who never touched it before ({', '.join(sorted(recent - authors))[:80]})", "git log")
+
+
+# ---------------------------------------------------------------- verdict --------------------------------------------------
+def verdict(findings, config):
+    block, confirm = int(config["block_score"]), int(config["confirm_score"])
+    harmful, place = findings.score("malware"), findings.score("jurisdiction")
+    if harmful >= block or any(f["score"] >= 100 for f in findings.items.values()):
+        return "block"
+    if config["jurisdiction"] == "block" and place >= confirm:
+        return "block"
+    if harmful >= confirm or config["jurisdiction"] == "confirm" and place >= confirm:
+        return "confirm"
+    return "pass"
+
+
+def inspect(folder, config, online=True):
+    files = package_files(folder)
+    if "PKGBUILD" not in files:
+        raise SystemExit(f"suspcheck: no PKGBUILD in {folder}")
+    findings = Findings()
+    names, pkgbuild = analyse(files, findings)
+    match = re.search(r"^pkgbase=[\"']?([\w@.+-]+)", pkgbuild, re.M)
+    base = ENV("PKGBASE") or (match.group(1) if match else (array(pkgbuild, "pkgname") or sorted(names) or [pathlib.Path(folder).resolve().name])[0])
+    if not re.fullmatch(r"[a-z0-9@_+][a-z0-9@._+-]*", base):
+        base = pathlib.Path(folder).resolve().name
+    state = load_state(base)
+    if online and not config["online"] == "no":
+        check_reputation(base, findings, config, state)
+        if config["github_location"] == "yes":
+            github_locations(files, findings)
+    else:
+        check_reputation(base, findings, dict(config, online="no"), state)
+    check_addresses(files, findings, config)
+    check_history(folder, files, findings, state)
+    return base, files, findings, state
+
+
+def report(base, findings, level, out=sys.stderr):
+    colour = out.isatty()
+    paint = lambda code, text: f"\033[{code}m{text}\033[0m" if colour else text
+    word = {"block": paint("1;31", "BLOCKED"), "confirm": paint("1;33", "ASK FIRST"), "pass": paint("32", "ok")}[level]
+    print(f"suspcheck: {base}: {word} (risk {findings.score()})", file=out)
+    for f in sorted(findings.items.values(), key=lambda f: -f["score"]):
+        mark = "!!" if f["score"] >= 60 else "! " if f["score"] >= 20 else "- "
+        print(f"  {mark} {f['text']}\n       {f['where']}", file=out)
+
+
+def ask(prompt):
+    try:
+        with open("/dev/tty", "r+b", buffering=0) as tty:
+            tty.write(prompt.encode())
+            return tty.readline().decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+
+
+def refresh_if_stale():
+    stamps = [f / "feeds" / ".stamp" for f in (SYSTEM, USER)]
+    newest = max((float(s.read_text() or 0) for s in stamps if s.is_file()), default=0)
+    if time.time() - newest > DAY and ENV("SUSPCHECK_NOUPDATE") != "1" and settings()["online"] == "yes":
+        if not newest:        # first run: the check would be empty without the lists
+            print("suspcheck: downloading the threat lists for the first time ...", file=sys.stderr)
+            update(quiet=True)
+        else:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "update", "--quiet"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def check(folder, quiet=False):
+    """The whole check of one folder, with the question to the user. True: go on."""
+    config = settings()
+    refresh_if_stale()
+    files = package_files(folder)
+    key = digest(files)
+    accepted = USER / "accepted" / key
+    if accepted.is_file() and time.time() - accepted.stat().st_mtime < DAY:
+        return True
+    base, files, findings, state = inspect(folder, config)
+    level = verdict(findings, config)
+    permanent = USER / "allowed" / base
+    if permanent.is_file() and permanent.read_text() == key or base in ENV("SUSPCHECK_ALLOW", "").split():
+        if level != "pass":
+            print(f"suspcheck: {base}: allowed by you although it scores {findings.score()}", file=sys.stderr)
+        level = "pass"
+        findings.items.clear()
+    if level != "pass" or not quiet and findings.items:
+        report(base, findings, level)
+    if level == "block":
+        answer = ask(f"To build it anyway type the package name ({base}), anything else stops: ")
+        if answer != base:
+            print(f"suspcheck: stopped. If you have read the files and trust them: suspcheck allow {base}", file=sys.stderr)
+            return False
+    elif level == "confirm":
+        answer = ask("Build this package? [y/N] ")
+        if answer is None:
+            print(f"suspcheck: nobody to ask, so {base} is not built. To accept it: suspcheck allow {base}", file=sys.stderr)
+            return False
+        if answer.lower() not in ("y", "yes"):
+            return False
+    elif not quiet:
+        print(f"suspcheck: {base}: nothing suspicious found", file=sys.stderr)
+    accepted.parent.mkdir(parents=True, exist_ok=True)
+    accepted.touch()
+    head = git(folder, "rev-parse", "HEAD") if (pathlib.Path(folder) / ".git").exists() else ""
+    if head:
+        state["commit"] = head
+    save_state(base, state)
+    return True
+
+
+# ---------------------------------------------------------------- commands -------------------------------------------------
+def clone(name):
+    if not re.fullmatch(r"[a-z0-9@_+][a-z0-9@._+-]*", name):
+        raise SystemExit(f"suspcheck: not a package name: {name!r}")
+    target = USER / "aur" / name
+    if (target / ".git").exists():
+        subprocess.run(["git", "-C", str(target), "pull", "-q", "--ff-only"], check=False)
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", f"{AUR}/{name}.git", str(target)], check=True)
+    return target
+
+
+def in_repos(name):
+    return shutil.which("pacman") and subprocess.run(["pacman", "-Sp", name], capture_output=True).returncode == 0
+
+
+def check_packages(names):
+    """NAME and every dependency that also comes from the AUR."""
+    queue, seen, good = list(names), set(), True
+    while queue and len(seen) < 60:
+        name = queue.pop(0)
+        results = aur_info(name)
+        base = results[0]["PackageBase"] if results else None
+        if not base:
+            if name in names:
+                print(f"suspcheck: {name} is not in the AUR", file=sys.stderr)
+                good = False
+            continue
+        if base in seen:
+            continue
+        seen.add(base)
+        config = settings()
+        _, _, findings, _ = inspect(clone(base), config)
+        level = verdict(findings, config)
+        report(base, findings, level, sys.stdout)
+        good = good and level != "block"
+        for dep in results[0].get("Depends", []) + results[0].get("MakeDepends", []):
+            dep = re.split(r"[<>=]", dep)[0]
+            if re.fullmatch(r"[a-z0-9@_+][a-z0-9@._+-]*", dep) and not in_repos(dep):
+                queue.append(dep)
+    return good
+
+
+def installed():
+    done = subprocess.run(["pacman", "-Qm"], capture_output=True, text=True)
+    names = [l.split()[0] for l in done.stdout.splitlines() if l]
+    incident, bad = feed_set("aur-incidents"), set(local_list("compromised-packages.txt"))
+    hits = 0
+    for name in names:
+        if name in bad:
+            print(f"!! {name}: shipped malware. Remove it and change your passwords and keys.")
+            hits += 1
+        elif name in incident:
+            info = subprocess.run(["pacman", "-Qi", name], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}).stdout
+            match = re.search(r"^Install Date\s*:\s*(.+)$", info, re.M)
+            try:
+                when = time.mktime(time.strptime(re.sub(r"\s+[A-Z+-][A-Z0-9+-]*$", "", match.group(1)), "%a %d %b %Y %I:%M:%S %p"))
+            except (AttributeError, ValueError):
+                when = None
+            window = (time.mktime((2026, 6, 9, 0, 0, 0, 0, 0, 0)), time.mktime((2026, 8, 15, 0, 0, 0, 0, 0, 0)))
+            if when is None or window[0] <= when <= window[1]:
+                print(f"!! {name}: on the list of hijacked packages and installed or updated during the attack. Treat this system as suspect.")
+                hits += 1
+            else:
+                print(f"-  {name}: was on the list of hijacked packages, but your copy is from another time")
+    print(f"suspcheck: {len(names)} foreign packages looked at, {hits} dangerous")
+    return hits == 0
+
+
+# ---------------------------------------------------------------- connecting the helpers -----------------------------------
+PARU_COMMAND = "if command -v suspcheck >/dev/null; then suspcheck hook; fi"
+YAY_BLOCK = """-- suspcheck >>> (remove this block to disconnect)
+yay.create_autocmd("AURPreInstall", {
+  desc = "suspcheck",
+  callback = function(event)
+    local dir = "'" .. event.data.dir:gsub("'", "'\\\\''") .. "'"
+    local r = os.execute("if command -v suspcheck >/dev/null; then suspcheck check " .. dir .. "; fi")
+    if r ~= 0 and r ~= true then yay.abort("suspcheck stopped " .. event.match) end
+  end,
+})
+-- suspcheck <<<
+"""
+
+
+def paru_config(text):
+    """Add the hook to a paru.conf, keeping a command the user already has (run after ours)."""
+    if "suspcheck" in text:
+        return text
+    old = re.search(r"^[ \t]*PreBuildCommand[ \t]*=[ \t]*(.+)$", text, re.M)
+    if old:
+        line = f"PreBuildCommand = suspcheck hook && {{ {old.group(1).rstrip().rstrip(';')}; }}"
+        return text[:old.start()] + line + text[old.end():]
+    options = re.search(r"^\[options\][ \t]*$", text, re.M)
+    line = f"PreBuildCommand = {PARU_COMMAND}\n"
+    if options:
+        return text[:options.end()] + "\n" + line + text[options.end():].lstrip("\n")
+    return text + ("\n" if text and not text.endswith("\n") else "") + "[options]\n" + line
+
+
+def yay_major():
+    try:
+        out = subprocess.run(["yay", "--version"], capture_output=True, text=True, timeout=10).stdout
+        return int(re.search(r"yay v(\d+)", out).group(1))
+    except Exception:
+        return None
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def setup(system):
+    if system:
+        conf = pathlib.Path(ENV("SUSPCHECK_PARU_CONF", "/etc/paru.conf"))
+        if conf.is_file():
+            new = paru_config(conf.read_text())
+            if new != conf.read_text():
+                conf.write_text(new)
+                print(f"suspcheck: paru is connected ({conf})")
+        return True
+    config = pathlib.Path(ENV("XDG_CONFIG_HOME", os.path.expanduser("~/.config")))
+    paru = config / "paru/paru.conf"
+    if paru.is_file() and ("PreBuildCommand" in paru.read_text() or not pathlib.Path(ENV("SUSPCHECK_PARU_CONF", "/etc/paru.conf")).is_file()):
+        write(paru, paru_config(paru.read_text()))
+    elif not paru.is_file() and not pathlib.Path(ENV("SUSPCHECK_PARU_CONF", "/etc/paru.conf")).is_file():
+        write(paru, paru_config(""))
+    lua = config / "yay/init.lua"
+    text = lua.read_text() if lua.is_file() else ""
+    if "suspcheck >>>" not in text:
+        write(lua, text + ("\n" if text and not text.endswith("\n") else "") + YAY_BLOCK)
+    major = yay_major()
+    if major is not None and major < 13:       # no hooks before yay 13: let it build through our makepkg
+        subprocess.run(["yay", "--save", "--makepkg", shutil.which("suspcheck-makepkg") or "/usr/bin/suspcheck-makepkg"], check=False)
+    print("suspcheck: paru and yay are connected for this user")
+    return True
+
+
+def status():
+    for name in FEEDS:
+        path = feed_path(name)
+        age = f"{int((time.time() - path.stat().st_mtime) / 3600)} h old" if path else "NOT DOWNLOADED (suspcheck update)"
+        print(f"  {name:<16} {age}")
+    for label, path, mark in (("paru (system)", pathlib.Path("/etc/paru.conf"), "suspcheck"),
+                              ("paru (user)", pathlib.Path.home() / ".config/paru/paru.conf", "suspcheck"),
+                              ("yay (user)", pathlib.Path.home() / ".config/yay/init.lua", "suspcheck")):
+        state = "connected" if path.is_file() and mark in path.read_text() else "not connected"
+        print(f"  {label:<16} {state}")
+    return True
+
+
+def makepkg(arguments):
+    """Stand-in for makepkg: every call that would read the PKGBUILD is checked first."""
+    if not {"-h", "--help", "-V", "--version"} & set(arguments) and os.path.isfile("PKGBUILD"):
+        if not check(os.getcwd(), quiet=True):
+            return 1
+    os.execv(ENV("SUSPCHECK_REAL_MAKEPKG", "/usr/bin/makepkg"), ["makepkg", *arguments])
+
+
+def main(argv):
+    if os.path.basename(sys.argv[0]) == "suspcheck-makepkg":
+        return makepkg(argv)
+    command, args = (argv[0], argv[1:]) if argv else ("help", [])
+    if command == "hook":
+        return 0 if check(os.getcwd()) else 1
+    if command == "check":
+        return 0 if check(args[0] if args else ".") else 1
+    if command == "pkg" and args:
+        refresh_if_stale()
+        return 0 if check_packages(args) else 1
+    if command == "update":
+        failed = update(quiet="--quiet" in args)
+        return 1 if len(failed) == len(FEEDS) else 0
+    if command == "allow" and args:
+        folder = pathlib.Path(args[1]) if len(args) > 1 else None
+        if not folder:
+            candidates = [pathlib.Path(os.path.expanduser(p)) / args[0] for p in ("~/.cache/paru/clone", "~/.cache/yay")]
+            candidates.append(USER / "aur" / args[0])
+            folder = next((c for c in candidates if (c / "PKGBUILD").is_file()), None)
+        if not folder:
+            print(f"suspcheck: give the folder: suspcheck allow {args[0]} DIR", file=sys.stderr)
+            return 1
+        write(USER / "allowed" / args[0], digest(package_files(folder)))
+        print(f"suspcheck: {args[0]} is allowed as it is now")
+        return 0
+    if command == "installed":
+        return 0 if installed() else 1
+    if command == "setup":
+        return 0 if setup("--system" in args) else 1
+    if command == "status":
+        return 0 if status() else 1
+    print(__doc__)
+    return 0 if command in ("help", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(1)
+    except SystemExit:
+        raise
+    except Exception as error:
+        # a bug here must neither pass a package silently nor lock the user out: say so and stop unless told otherwise
+        print(f"suspcheck: internal error ({type(error).__name__}: {error}). SUSPCHECK_SKIP=1 builds without the check.", file=sys.stderr)
+        sys.exit(0 if os.environ.get("SUSPCHECK_SKIP") == "1" else 1)
