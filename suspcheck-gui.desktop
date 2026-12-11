@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=suspcheck
+Comment=Settings of the AUR safety check: lists, permissions, country rules, scan results
+Exec=/usr/bin/suspcheck-gui
+Icon=security-medium
+Categories=Settings;Security;
+Terminal=false
+Keywords=aur;paru;yay;malware;sanctions;security;

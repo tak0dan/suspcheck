@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""suspcheck-gui: the settings window of suspcheck.
+
+It holds no rules of its own. Every read and every change goes through `suspcheck api ...` (JSON), so the window, the
+command line and the paru/yay hooks always look at the same files. Works offline: the downloaded lists are only shown,
+and "Update now" is the only button that needs the network.
+"""
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
+                             QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
+                             QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+STYLE = """
+QWidget { background:#0b1020; color:#f4f0eb; font-size:13px; }
+QListWidget, QTableWidget, QPlainTextEdit, QLineEdit, QComboBox { background:#141b33; border:1px solid #2a3560; border-radius:6px; padding:4px; }
+QListWidget::item { padding:8px; } QListWidget::item:selected { background:#27345f; }
+QHeaderView::section { background:#1b2445; padding:5px; border:0; }
+QPushButton { background:#27345f; border:0; border-radius:6px; padding:7px 14px; } QPushButton:hover { background:#34457d; }
+QPushButton:disabled { color:#777; }
+QLabel#h { font-size:18px; font-weight:600; } QLabel#note { color:#aab3d4; }
+"""
+MODES = ["off", "warn", "ask", "block"]
+LEVELS = ["", "allow", "warn", "ask", "block"]
+GROUPS = {"analysis": "Analysis of the package files", "malware": "Malware and phishing lists", "sanctions": "Sanctions lists (strongest level: block)",
+          "state": "Government, military and state-corporation domains", "country": "Country and suffix rules (your own)", "custom": "Your own lists"}
+
+
+def backend():
+    own = os.environ.get("SUSPCHECK_BIN")
+    return [own] if own else [shutil.which("suspcheck") or "/usr/bin/suspcheck"]
+
+
+def api(*args, timeout=600):
+    """One call of the command-line interface. Returns the JSON answer, or {'error': text}."""
+    try:
+        run = subprocess.run([*backend(), "api", *map(str, args)], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return json.loads(run.stdout or "{}") or {"error": run.stderr.strip() or "no answer"}
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"error": str(error)}
+
+
+def heading(text, note=""):
+    box = QWidget()
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 6)
+    title = QLabel(text)
+    title.setObjectName("h")
+    lay.addWidget(title)
+    if note:
+        label = QLabel(note)
+        label.setObjectName("note")
+        label.setWordWrap(True)
+        lay.addWidget(label)
+    return box
+
+
+class Overview(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading("suspcheck", "Looks at AUR packages before they are built: malware patterns, hijack lists, sanctions lists, and "
+                                           "alerts about maintainers' contact addresses. Everything here is stored in plain files the command line reads too."))
+        self.on = QCheckBox("suspcheck is ON (the paru, yay and UNI checks run)")
+        self.on.toggled.connect(lambda v: self.win.set("enabled", "yes" if v else "no"))
+        self.cap = QComboBox()
+        self.cap.addItems(["block", "ask", "allow"])
+        self.cap.currentTextChanged.connect(lambda v: self.win.set("cap", v))
+        self.online = QCheckBox("Allow lookups on the network (AUR facts, list updates)")
+        self.online.toggled.connect(lambda v: self.win.set("online", "yes" if v else "no"))
+        self.profile = QCheckBox("Also read the public GitHub profile of source owners (online, off by default)")
+        self.profile.toggled.connect(lambda v: self.win.set("github_profile", "yes" if v else "no"))
+        form = QFormLayout()
+        form.addRow("Strictest thing suspcheck may do", self.cap)
+        for w in (self.on, self.online, self.profile):
+            lay.addWidget(w)
+        lay.addLayout(form)
+        note = QLabel("block = stop; ask = ask you first; allow = only tell you, never stop. A sanctions-list hit that is blocked can only be "
+                      "overridden with your sudo password.")
+        note.setObjectName("note")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+        row = QHBoxLayout()
+        self.update_button = QPushButton("Update the lists now")
+        self.update_button.clicked.connect(self.win.update_feeds)
+        row.addWidget(self.update_button)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addStretch()
+
+    def load(self, state):
+        for widget, value in ((self.on, state["enabled"] == "yes"), (self.online, state["online"] == "yes"), (self.profile, state["github_profile"] == "yes")):
+            widget.blockSignals(True)
+            widget.setChecked(value)
+            widget.blockSignals(False)
+        self.cap.blockSignals(True)
+        self.cap.setCurrentText(state["cap"])
+        self.cap.blockSignals(False)
+        c = state["connected"]
+        self.info.setText(f"suspcheck {state['version']}.  paru: {'connected' if c['paru'] else 'not connected'}.  yay: {'connected' if c['yay'] else 'not connected'}"
+                          f"  (connect with: suspcheck setup).\nSettings: {state['paths']['user']}")
+
+
+class Sources(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading("Lists and sources", "Each source has its own permission: off, warn (shown, never stops), ask, or block. "
+                                                    "Hover a row for its licence."))
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Group", "Source", "Permission", "Entries", "Updated", "Licence"])
+        self.table.verticalHeader().hide()
+        lay.addWidget(self.table)
+
+    def load(self, state, feeds):
+        by_id = {f["id"]: f for f in feeds}
+        rows = [s for s in state["sources"]]
+        self.table.setRowCount(0)
+        order = list(GROUPS)
+        rows.sort(key=lambda s: (order.index(s["group"]) if s["group"] in order else 99))
+        for s in rows:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            name = QTableWidgetItem(s["name"])
+            name.setToolTip(f"{s['home']}\nLicence: {s['licence']}")
+            self.table.setItem(r, 0, QTableWidgetItem(GROUPS.get(s["group"], s["group"]).split(" (")[0]))
+            self.table.setItem(r, 1, name)
+            combo = QComboBox()
+            combo.addItems(MODES)
+            combo.setCurrentText(s["mode"])
+            combo.currentTextChanged.connect(lambda v, sid=s["id"]: self.win.set("mode." + sid, v))
+            self.table.setCellWidget(r, 2, combo)
+            f = by_id.get(s["id"])
+            self.table.setItem(r, 3, QTableWidgetItem(str(f["entries"]) if f else "—"))
+            age = "never" if f and f["age_hours"] is None else (f"{f['age_hours']} h ago" if f else "built in")
+            self.table.setItem(r, 4, QTableWidgetItem(age))
+            self.table.setItem(r, 5, QTableWidgetItem(s["licence"]))
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+
+
+class ListEditor(QWidget):
+    """Entries of one kind of list: shipped, administrator and your own; only your own can change (a shipped one is masked)."""
+    def __init__(self, win, kinds, title, note):
+        super().__init__()
+        self.win, self.state = win, {}
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading(title, note))
+        top = QHBoxLayout()
+        self.kind = QComboBox()
+        for k in kinds:
+            self.kind.addItem(k, k)
+        self.kind.currentIndexChanged.connect(self.refresh)
+        top.addWidget(QLabel("List:"))
+        top.addWidget(self.kind, 1)
+        lay.addLayout(top)
+        self.help = QLabel()
+        self.help.setObjectName("note")
+        self.help.setWordWrap(True)
+        lay.addWidget(self.help)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Entry", "Level", "Note", "From"])
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        lay.addWidget(self.table)
+        add = QHBoxLayout()
+        self.value, self.level, self.note = QLineEdit(), QComboBox(), QLineEdit()
+        self.value.setPlaceholderText("entry, e.g. example.org or .xx")
+        self.note.setPlaceholderText("note (optional)")
+        self.level.addItems(["(list default)", "allow", "warn", "ask", "block"])
+        for w in (self.value, self.level, self.note):
+            add.addWidget(w)
+        button = QPushButton("Add")
+        button.clicked.connect(self.add)
+        add.addWidget(button)
+        lay.addLayout(add)
+        row = QHBoxLayout()
+        for text, fn in (("Remove selected", self.remove), ("Import…", self.imp), ("Export mine…", self.exp), ("Reset my entries", self.reset)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+
+    def load(self, state):
+        self.state = state
+        self.refresh()
+
+    def current(self):
+        return self.kind.currentData()
+
+    def refresh(self):
+        kind = self.current()
+        if not kind or not self.state:
+            return
+        self.help.setText(f"{self.state['kinds'][kind]['holds']}: {self.state['kinds'][kind]['help']}")
+        data = api("list", "show", kind)
+        self.table.setRowCount(0)
+        for e in data.get("entries", []):
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            for c, text in enumerate((e["value"], e["level"] or f"(default: {data['default_level']})", e["note"], e["origin"])):
+                self.table.setItem(r, c, QTableWidgetItem(text))
+        self.table.resizeColumnsToContents()
+
+    def add(self):
+        value = self.value.text().strip()
+        if not value:
+            return
+        level = self.level.currentText() if self.level.currentIndex() else ""
+        answer = api("list", "add", self.current(), value, *([level] if level else []), *(self.note.text().split() if self.note.text().strip() else []))
+        if "error" in answer:
+            QMessageBox.warning(self, "suspcheck", answer["error"])
+        self.value.clear()
+        self.note.clear()
+        self.refresh()
+
+    def remove(self):
+        for index in {i.row() for i in self.table.selectedIndexes()}:
+            api("list", "remove", self.current(), self.table.item(index, 0).text())
+        self.refresh()
+
+    def imp(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import a list (one entry per line)")
+        if path:
+            answer = api("list", "import", self.current(), path)
+            QMessageBox.information(self, "suspcheck", f"{answer.get('added', 0)} entries added" if "error" not in answer else answer["error"])
+            self.refresh()
+
+    def exp(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export my entries", f"{self.current()}.txt")
+        if path:
+            api("list", "export", self.current(), path)
+
+    def reset(self):
+        if QMessageBox.question(self, "suspcheck", "Remove all of your own entries (and masks) in this list?") == QMessageBox.StandardButton.Yes:
+            api("list", "reset", self.current())
+            self.refresh()
+
+
+class Country(ListEditor):
+    def __init__(self, win):
+        super().__init__(win, ["country-rules", "locations", "timezones"], "Country and suffix rules",
+                         "ALERT rules for maintainers and contributors. They compare the SUFFIX of a contact address (the .xx at the end) "
+                         "with your list, and nothing else: no names, languages, photos or guesses about who anybody is. A match asks "
+                         "'a maintainer or contributor gave a contact address ending in .xx; build it?' and never blocks unless you set the level to block. "
+                         "The shipped suffixes (.ru .su .by .ir .kp .cn and .рф) follow the sanctions regimes of the EU, UK, USA and Ukraine; "
+                         "add or remove any country suffix for your own computer here. Places on GitHub profiles and commit time zones are "
+                         "weak hints: the time zone list is off until you switch its source on in 'Lists and sources'.")
+
+
+class Feeds(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading("Your own downloaded lists", "Add a list of domains (one per line), package names, or an official sanctions export "
+                                                           "(OFAC csv, EU xml, UK csv, UN xml) by its address. Example: Ukraine's NSDC register needs a key "
+                                                           "and is not shipped; add it here when you have one."))
+        self.list = QListWidget()
+        lay.addWidget(self.list)
+        row = QHBoxLayout()
+        self.name, self.url, self.fmt = QLineEdit(), QLineEdit(), QComboBox()
+        self.name.setPlaceholderText("name")
+        self.url.setPlaceholderText("https://…")
+        self.fmt.addItems(["hosts", "names", "ofac", "uk", "eu", "un"])
+        for w in (self.name, self.url, self.fmt):
+            row.addWidget(w)
+        add = QPushButton("Add")
+        add.clicked.connect(self.add)
+        row.addWidget(add)
+        lay.addLayout(row)
+        rm = QPushButton("Remove selected")
+        rm.clicked.connect(self.remove)
+        lay.addWidget(rm, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def load(self, feeds):
+        self.list.clear()
+        for f in feeds:
+            if f["user_added"]:
+                item = f"{f['id']}  ·  {f['name']}  ·  {f['format']}  ·  {f['entries']} entries  ·  {f['url']}"
+                self.list.addItem(item)
+                self.list.item(self.list.count() - 1).setData(Qt.ItemDataRole.UserRole, f["id"])
+
+    def add(self):
+        if self.name.text().strip() and self.url.text().strip():
+            answer = api("feed-add", self.name.text().strip(), self.url.text().strip(), self.fmt.currentText(), self.name.text().strip())
+            if "error" in answer:
+                QMessageBox.warning(self, "suspcheck", answer["error"])
+            self.name.clear()
+            self.url.clear()
+            self.win.reload()
+
+    def remove(self):
+        for item in self.list.selectedItems():
+            api("feed-remove", item.data(Qt.ItemDataRole.UserRole))
+        self.win.reload()
+
+
+class Database(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading("Local database", "What is stored on this computer: the downloaded lists, the packages you allowed, and the log of "
+                                                 "every time you overrode a sanctions-list hit."))
+        top = QHBoxLayout()
+        self.feed, self.query = QComboBox(), QLineEdit()
+        self.query.setPlaceholderText("search entries …")
+        self.query.returnPressed.connect(self.search)
+        go = QPushButton("Search")
+        go.clicked.connect(self.search)
+        for w in (self.feed, self.query):
+            top.addWidget(w, 1)
+        top.addWidget(go)
+        lay.addLayout(top)
+        self.count = QLabel()
+        self.count.setObjectName("note")
+        lay.addWidget(self.count)
+        self.results = QListWidget()
+        lay.addWidget(self.results, 2)
+        row = QHBoxLayout()
+        self.exception = QPushButton("Allow selected domain (my own list)")
+        self.exception.clicked.connect(self.allow_selected)
+        row.addWidget(self.exception)
+        lay.addLayout(row)
+        lay.addWidget(QLabel("Packages you allowed as they are:"))
+        self.allowed = QListWidget()
+        lay.addWidget(self.allowed, 1)
+        row2 = QHBoxLayout()
+        revoke = QPushButton("Revoke selected")
+        revoke.clicked.connect(self.revoke)
+        clear = QPushButton("Forget today's accepted packages")
+        clear.clicked.connect(lambda: (api("allowed", "clear-accepted"), self.load()))
+        row2.addWidget(revoke)
+        row2.addWidget(clear)
+        row2.addStretch()
+        lay.addLayout(row2)
+        lay.addWidget(QLabel("Overrides log:"))
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        lay.addWidget(self.log, 1)
+
+    def load(self, feeds=None):
+        if feeds is not None and self.feed.count() != len(feeds):
+            self.feed.clear()
+            for f in feeds:
+                self.feed.addItem(f["id"], f["id"])
+        data = api("allowed")
+        self.allowed.clear()
+        self.allowed.addItems(data.get("allowed", []))
+        self.log.setPlainText("\n".join(api("overrides").get("overrides", [])) or "(nothing overridden)")
+
+    def search(self):
+        data = api("cache", self.feed.currentData(), self.query.text().strip())
+        self.results.clear()
+        if "error" in data:
+            self.count.setText(data["error"])
+            return
+        self.count.setText(f"{data['matches']} of {data['total']} entries match" + (" (first 500 shown)" if data["matches"] > 500 else ""))
+        self.results.addItems(data["entries"])
+
+    def allow_selected(self):
+        item = self.results.currentItem()
+        if item and "@" not in item.text():
+            api("list", "add", "domains", item.text(), "allow", "from the local database")
+            QMessageBox.information(self, "suspcheck", f"{item.text()} is in your own allow list. A domain that a sanctions list names stays "
+                                                       "blocked there unless you add it with `suspcheck allow-domain` (asks for your sudo password).")
+
+    def revoke(self):
+        item = self.allowed.currentItem()
+        if item:
+            api("allowed", "revoke", item.text())
+            self.load()
+
+
+class Scans(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.rows = []
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading("Scan results", "Every check that paru, yay, UNI or you started, with the reasons."))
+        split = QSplitter(Qt.Orientation.Vertical)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Time", "Package", "Verdict", "Findings"])
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.itemSelectionChanged.connect(self.show_reasons)
+        self.detail = QPlainTextEdit()
+        self.detail.setReadOnly(True)
+        split.addWidget(self.table)
+        split.addWidget(self.detail)
+        lay.addWidget(split, 1)
+        row = QHBoxLayout()
+        scan = QPushButton("Scan a folder with a PKGBUILD…")
+        scan.clicked.connect(self.scan)
+        row.addWidget(scan)
+        row.addStretch()
+        lay.addLayout(row)
+
+    def load(self):
+        self.rows = api("history", 200).get("history", [])
+        self.table.setRowCount(0)
+        for h in self.rows:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("time", 0)))
+            for c, text in enumerate((when, h["base"], h["verdict"], str(len(h["findings"])))):
+                self.table.setItem(r, c, QTableWidgetItem(text))
+        self.table.resizeColumnsToContents()
+
+    def show_reasons(self):
+        r = self.table.currentRow()
+        if 0 <= r < len(self.rows):
+            h = self.rows[r]
+            lines = [f"{h['base']}: {h['verdict']} (risk {h['score']})", ""]
+            for f in h["findings"]:
+                lines.append(f"[{'ALERT' if f.get('tier') == 'alert' else f['level'].upper()}] ({f['source']}) {f['text']}\n    {f.get('where', '')}")
+            self.detail.setPlainText("\n".join(lines))
+
+    def scan(self):
+        folder = QFileDialog.getExistingDirectory(self, "Folder with a PKGBUILD")
+        if folder:
+            answer = api("scan", folder)
+            self.load()
+            if "error" in answer:
+                QMessageBox.warning(self, "suspcheck", answer["error"])
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("suspcheck")
+        self.resize(1040, 720)
+        self.pages = [("Overview", Overview(self)), ("Lists and sources", Sources(self)),
+                      ("Your lists", ListEditor(self, ["domains", "maintainers", "packages", "npm", "urls", "allow", "sanctioned", "state-domains"],
+                                                "Your lists", "Domains and suffixes, maintainers and users, packages, URL patterns. A shipped entry you remove "
+                                                              "is masked, not deleted. Format of a level: allow (never reported), warn, ask, block.")),
+                      ("Country rules", Country(self)), ("Downloaded lists", Feeds(self)), ("Database", Database(self)), ("Scan results", Scans(self))]
+        self.nav = QListWidget()
+        self.nav.setFixedWidth(190)
+        self.stack = QStackedWidget()
+        for title, page in self.pages:
+            self.nav.addItem(title)
+            self.stack.addWidget(page)
+        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.nav.currentRowChanged.connect(lambda _: self.refresh_current())
+        self.status = QLabel()
+        self.status.setObjectName("note")
+        root = QWidget()
+        outer = QVBoxLayout(root)
+        row = QHBoxLayout()
+        row.addWidget(self.nav)
+        row.addWidget(self.stack, 1)
+        outer.addLayout(row, 1)
+        outer.addWidget(self.status)
+        self.setCentralWidget(root)
+        self.state, self.feeds = {}, []
+        self.reload()
+        self.nav.setCurrentRow(0)
+
+    def set(self, key, value):
+        answer = api("set", key, value)
+        self.status.setText(answer.get("error") or f"saved: {key} = {value}")
+
+    def reload(self):
+        self.state = api("state")
+        if "error" in self.state:
+            self.status.setText("suspcheck could not be read: " + self.state["error"])
+            return
+        self.feeds = api("feeds").get("feeds", [])
+        self.pages[0][1].load(self.state)
+        self.pages[1][1].load(self.state, self.feeds)
+        self.pages[2][1].load(self.state)
+        self.pages[3][1].load(self.state)
+        self.pages[4][1].load(self.feeds)
+        self.pages[5][1].load(self.feeds)
+        self.pages[6][1].load()
+
+    def refresh_current(self):
+        page = self.pages[self.stack.currentIndex()][1]
+        if isinstance(page, Scans):
+            page.load()
+        elif isinstance(page, Database):
+            page.load(self.feeds)
+
+    def update_feeds(self):
+        self.status.setText("Downloading the lists … (needs the network)")
+        QApplication.processEvents()
+        answer = api("update")
+        failed = answer.get("failed", [])
+        self.status.setText("Lists updated." if not failed else "Not updated: " + ", ".join(failed) + " (the previous copy is kept)")
+        self.reload()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyleSheet(STYLE)
+    window = Window()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

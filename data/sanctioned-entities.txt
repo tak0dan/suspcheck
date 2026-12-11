@@ -1,0 +1,7 @@
+# Entities that official sanctions lists name, whose domains the downloaded lists do not carry. They BLOCK, and nothing but
+# your own allow list (which takes the sudo password) can undo that.
+# Each entry was checked against the OFAC SDN, EU and UK lists on 2026-12-11 (website field of the entry).
+sberbank.ru   # OFAC SDN: Sberbank
+vtb.ru   # OFAC SDN: VTB Bank
+vk.com   # EU and UK lists: VK
+bankmellat.ir   # OFAC SDN and UK list: Bank Mellat

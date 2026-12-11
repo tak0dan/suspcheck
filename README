@@ -17,9 +17,10 @@ What it looks at
   * the AUR: orphaned, brand new, changed hands, look-alike names, your denied maintainers;
   * what changed since you last built it: a new JavaScript tool, a new install script, a committer never seen before;
   * threat lists: URLhaus, HaGeZi TIF, Phishing.Database, Arch's list of hijacked packages;
-  * sanctions: website and e-mail addresses of OFAC SDN and UK Sanctions List entries, plus the domains you chose.
+  * sanctions: website and e-mail addresses of OFAC SDN, EU, UK and UN list entries (blocked), state domains and your own lists;
+  * alerts: contact-address suffixes you chose (shipped: the sanctions-regime countries), asked about, never blocked;
 
-Verdicts: ok / ASK FIRST (y/N) / BLOCKED (type the package name to build anyway). With nobody to ask, ASK FIRST and BLOCKED
+Verdicts: ok / ASK FIRST (y/N) / BLOCKED (type the package name to build anyway; a sanctions-list hit takes the sudo password). With nobody to ask, ASK FIRST and BLOCKED
 do not build. `suspcheck allow NAME` accepts a package as it is; any change to its files asks again.
 
 Commands: hook, check DIR, pkg NAME (with AUR dependencies, nothing is built), installed (audit what you have), update,
@@ -28,42 +29,49 @@ allow, setup, status. Settings: /etc/suspcheck/ and ~/.config/suspcheck/ (suspch
 Limits: it reads files, it does not run them. A clean result is not proof; malware inside the downloaded source of an
 otherwise ordinary package is not seen. Read the PKGBUILD.
 
-Threat lists are downloaded to your computer, not shipped with the package, and keep their own terms:
+Threat lists are downloaded to your computer, not shipped with the package, and keep their own terms (checked 2026-12-11):
   URLhaus filter (malware-filter, CC0 data) · HaGeZi DNS blocklists (GPL-3.0) · Phishing.Database (MIT)
-  OFAC SDN list (US government, public domain) · UK Sanctions List (Open Government Licence v3)
+  OFAC SDN list (US government, public domain)
+  EU consolidated financial sanctions list (European Commission open data, reuse allowed, Decision 2011/833/EU)
+  UK Sanctions List (Open Government Licence v3.0)
+  UN Security Council consolidated list (United Nations, free to use with attribution)
   AUR metadata and the hijacked-package list (Arch Linux)
+Ukraine's NSDC sanctions register (drs.nsdc.gov.ua) is not shipped: its data interface needs an access key, and the only free mirror
+(OpenSanctions) is licensed for non-commercial use only. If you have a key or a licence, add the export as your own list in the
+settings window ("Downloaded lists", formats hosts, names, ofac, uk, eu, un) and it is used like the others. Entries of the
+EU, UK, US and UN lists already cover the regimes that Ukraine's partners apply.
 
-Rationale of the jurisdiction layer
------------------------------------
-This project does **not** blacklist on nationality or ethnicity.
-It implements a *jurisdiction- and sanctions-aware supply chain risk filter*
-for AUR and makepkg.
+What the defaults do (and do not do)
+------------------------------------
+* Anything that a **sanctions list** names (a website or an e-mail address in an entry of OFAC, EU, UK or UN) is BLOCKED, the strongest
+  level, together with the few named entities in `sanctioned-entities.txt`. Only real list entries count: whole domain endings
+  and companies that no list names are not blocked. A blocked sanctions hit is not an "are you sure?" question: building it needs your
+  sudo password, which is asked by sudo itself and is logged in ~/.cache/suspcheck/overrides.log. To allow a domain for good use
+  `suspcheck allow-domain HOST` (also asks for the password) or put it in ~/.config/suspcheck/allow-domains.txt on purpose;
+  every time that hides a list hit it is logged.
+* **Government, military and state-corporation domains** of Russia, Belarus, Iran, North Korea and China (`.gov.ru`, `.mil.ru`,
+  `.gov.by`, `.gov.ir`, `.gov.kp`, `.gov.cn`, ... and a short list of state companies and media in `state-domains.txt`) ASK by default;
+  set the permission of the list to block in the settings if you want a ban.
+* **Alerts about maintainers and contributors**: a contact address (a maintainer, contributor or packager line of the recipe, or a
+  commit author) ending in a suffix from `country-rules.txt` (shipped: .ru .su .by .ir .kp .cn .рф, the sanctions-regime countries)
+  raises the first message of the report: "a contact address of a maintainer or contributor ends in .xx: <address>. This is only
+  the suffix of an address; it says nothing about who the person is. Build this package anyway?" It ASKS and never blocks unless you
+  write block next to the suffix. The check looks at address suffixes, state domains and sanctioned names and nothing else: never
+  at personal names, photos, languages or nationality, and no shipped rule flags where somebody lives. Commit time zones and places
+  on GitHub profiles exist only as weak hints and are off until you list some.
+* Country and suffix rules are YOUR feature: open "Country rules" in the settings window (or edit
+  ~/.config/suspcheck/country-rules.txt) to add any country suffix at any level, or remove one. Israel, Jordan and Palestine are not
+  in any shipped list.
+* Consumer mail providers (gmail, outlook, yandex, mail.ru, 163.com, ...) are never reported as domains.
 
-The denylist includes:
-- **Russian state-owned companies and domains** (e.g., Gazprom, Sberbank,
-Rosatom) that directly finance and support Russia’s **illegal invasion and
-aggression against Ukraine since 2014 (escalated in 2022)**.
-- **Russian state propaganda outlets** (RT, Sputnik, RIA, TASS, Rossiyskaya
-Gazeta) used to spread disinformation and legitimize war crimes.
-- **Other sanctioned/authoritarian states** (Belarus, Iran, Syria, DPRK,
-Venezuela, Palestine territories under Hamas) included for their role in
-censorship, aggressive wars, or support of Russia’s aggression.
+Settings window and command line
+--------------------------------
+`suspcheck-gui` (menu: "suspcheck") edits the same files as the command line; `suspcheck api state` and friends are the stable JSON
+interface it uses. Per-user files live in ~/.config/suspcheck/: suspcheck.conf (enabled, cap, online, mode.SOURCE = off|warn|ask|block),
+blocked-domains.txt, country-rules.txt, denied-maintainers.txt, compromised-packages.txt, blocked-urls.txt, allow-domains.txt,
+feeds.json. A line is `entry [allow|warn|ask|block] # note`; `!entry` removes a shipped entry.
 
-This tool is a *heuristic*. It warns users if packages are maintained or
-sourced from high-risk jurisdictions.
-Users can override, edit, or disable lists as they see fit by adding or
-removing data in /etc/suspcheck/.
-
-Also, this list only sends warnings and those packages can still be installed.
-Again, this is not a censorship tool, this is an information providing tool if
-you feel suspicious about any of those organizations and want to avoid packages
-from maintainers working on any of them.
-
-I believe - it is quite important to be aknowledged about certain data about
-maintainer of the package you are installing and be able to filter or control
-your packages.
-
-Sanctions entries and the domains listed above only ASK (setting `jurisdiction = warn | confirm | block`). The location of a
-GitHub profile is mentioned and never blocks. Nobody is judged by name, nationality or ethnicity.
+UNI: the UNI package manager builds AUR recipes without paru or yay; it runs suspcheck on every recipe itself (scan in the review,
+gate before makepkg).
 
 License: GPL-3.0-or-later.

@@ -8,11 +8,14 @@
   suspcheck update               refresh the threat lists
   suspcheck allow PKGBASE        accept the files of PKGBASE as they are now (asked again when they change)
   suspcheck setup [--system]     connect suspcheck to paru and yay
+  suspcheck allow-domain HOST    the deliberate override for a domain a sanctions list names (dated, logged)
+  suspcheck api ...              JSON interface of the settings window (suspcheck-gui); try: suspcheck api state
   suspcheck status               which lists are loaded and how the helpers are connected
 
 Exit status: 0 go on, 1 blocked. SUSPCHECK_ALLOW="pkgbase ..." lets named packages through once.
 """
 import csv
+import fnmatch
 import gzip
 import hashlib
 import io
@@ -27,6 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
+VERSION = "2.1.0"
 ENV = os.environ.get
 SHARE = pathlib.Path(ENV("SUSPCHECK_SHARE", "/usr/share/suspcheck"))
 if not SHARE.is_dir():
@@ -44,16 +48,48 @@ FEEDS = {
     "malware-hagezi": ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt", "hosts", 20000),
     "phishing": ("https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt", "hosts", 20000),
     "sanctions-ofac": ("https://www.treasury.gov/ofac/downloads/sdn.csv", "ofac", 100),
+    "sanctions-eu": ("https://webgate.ec.europa.eu/fsd/fsf/public/files/xmlFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw", "eu", 100),
     "sanctions-uk": ("https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.csv", "uk", 100),
+    "sanctions-un": ("https://scsanctions.un.org/resources/xml/en/consolidated.xml", "un", 30),
     "aur-incidents": ("https://md.archlinux.org/s/SxbqukK6IA/download", "names", 200),
     "aur-meta": (AUR + "/packages-meta-v1.json.gz", "meta", 20000),
 }
+# id: (name, group, default mode, licence, home page). Modes: off (not used), warn (shown, never stops), ask, block.
+SOURCE_INFO = {
+    "patterns": ("Patterns in the package files", "analysis", "block", "built in (GPL-3.0-or-later)", ""),
+    "aur-metadata": ("AUR facts: orphaned, new, changed hands, look-alike names", "analysis", "block", "built in; data from the AUR", "https://aur.archlinux.org"),
+    "history": ("What changed since you last built the package", "analysis", "block", "built in", ""),
+    "aur-incidents": ("Arch Linux list of hijacked AUR packages (2026)", "malware", "block", "Arch Linux wiki document", "https://md.archlinux.org/s/SxbqukK6IA"),
+    "malware-urlhaus": ("URLhaus malware hosts (via malware-filter)", "malware", "block", "CC0 data (abuse.ch), MIT filter", "https://urlhaus.abuse.ch"),
+    "malware-hagezi": ("HaGeZi Threat Intelligence Feeds", "malware", "block", "GPL-3.0", "https://github.com/hagezi/dns-blocklists"),
+    "phishing": ("Phishing.Database", "malware", "block", "MIT", "https://github.com/Phishing-Database/Phishing.Database"),
+    "sanctions-ofac": ("OFAC SDN list (United States)", "sanctions", "block", "US government work, public domain", "https://ofac.treasury.gov/sanctions-list-service"),
+    "sanctions-eu": ("EU consolidated financial sanctions list", "sanctions", "block", "European Commission open data, reuse allowed (Decision 2011/833/EU)", "https://data.europa.eu/data/datasets/consolidated-list-of-persons-groups-and-entities-subject-to-eu-financial-sanctions"),
+    "sanctions-uk": ("UK Sanctions List (FCDO)", "sanctions", "block", "Open Government Licence v3.0", "https://www.gov.uk/government/publications/the-uk-sanctions-list"),
+    "sanctions-un": ("UN Security Council consolidated list", "sanctions", "block", "United Nations, free to use with attribution", "https://main.un.org/securitycouncil/en/content/un-sc-consolidated-list"),
+    "sanctions-named": ("Named sanctioned entities (domains the lists name, kept up to date by Sunshine OS)", "sanctions", "block", "compiled from the official lists above", ""),
+    "state-domains": ("Government, military and state-corporation domains (Russia, Belarus, Iran, North Korea, China)", "state", "ask", "Sunshine OS list, GPL-3.0-or-later; edit freely", ""),
+    "country-rules": ("Alert: maintainer or contributor contact address on a suffix you chose", "country", "ask", "your rules (shipped: sanctions-regime suffixes, ask only)", ""),
+    "custom-domains": ("Your domains and domain suffixes", "custom", "ask", "yours", ""),
+    "custom-maintainers": ("Your maintainers and users", "custom", "block", "yours", ""),
+    "custom-packages": ("Your packages and npm names", "custom", "block", "yours", ""),
+    "custom-urls": ("Your URL patterns", "custom", "ask", "yours", ""),
+    "locations": ("GitHub profile places you chose (off unless you add some)", "country", "ask", "yours", ""),
+    "timezone-hints": ("Commit time zones you chose (weak signal, off by default)", "country", "off", "yours", ""),
+}
+CAP_ORDER = {"allow": 1, "ask": 2, "block": 3}
+RANK = {"warn": 1, "ask": 2, "block": 3}
 # hosts that serve everybody: a list entry for one of them (or for a name under it) says nothing about a package
 SHARED = set("""github.com githubusercontent.com github.io gitlab.com gitlab.io codeberg.org sourceforge.net sr.ht bitbucket.org
 gnu.org kernel.org archlinux.org debian.org freedesktop.org gnome.org kde.org apache.org python.org pythonhosted.org pypi.org
 npmjs.org npmjs.com crates.io golang.org google.com googleapis.com mozilla.org microsoft.com apple.com amazonaws.com
 cloudfront.net cloudflare.com facebook.com twitter.com x.com t.me youtube.com instagram.com linkedin.com wikipedia.org""".split())
-MAILPROVIDERS = set("gmail.com outlook.com hotmail.com yahoo.com proton.me protonmail.com icloud.com aol.com live.com gmx.de gmx.net".split())
+MAILPROVIDERS = set("""gmail.com googlemail.com outlook.com hotmail.com live.com msn.com yahoo.com ymail.com proton.me protonmail.com
+icloud.com me.com aol.com gmx.de gmx.net gmx.com web.de mail.com zoho.com fastmail.com tutanota.com tuta.io hey.com
+mail.ru bk.ru list.ru inbox.ru yandex.ru yandex.com yandex.by yandex.kz ya.ru rambler.ru ukr.net i.ua meta.ua email.ua
+163.com 126.com yeah.net qq.com foxmail.com sina.com sina.cn sohu.com 139.com aliyun.com
+naver.com daum.net hanmail.net seznam.cz o2.pl wp.pl interia.pl onet.pl free.fr orange.fr laposte.net libero.it
+users.noreply.github.com noreply.github.com localhost example.com example.org""".split())
 
 
 def parse_feed(kind, text):
@@ -79,6 +115,20 @@ def parse_feed(kind, text):
                         out.add(host_of(web))
                 for mail in re.findall(r"[\w.+-]+@[\w.-]+\.\w+", row.get("Email address") or ""):
                     out.add(mail.lower())
+    elif kind in ("eu", "un"):
+        if kind == "eu":
+            for value in re.findall(r'contactInfo key="WEB" value="([^"]*)"', text):
+                for web in re.split(r"[\s;,]+|\band\b", value):
+                    if "." in web and "@" not in web and len(web) > 3:
+                        out.add(host_of(web.strip("()<>[].,")))
+            for value in re.findall(r'contactInfo key="EMAIL" value="([^"]*)"', text):
+                value = re.sub(r"\.\s+(?=com|net|org|ru|ir)", ".", value)
+                out.update(m.lower().rstrip(".") for m in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", value))
+        else:
+            for web in re.findall(r"[Ww]ebsite[s]?:?\s*(https?://[^\s;,)<]+|www\.[^\s;,)<]+)", text):
+                out.add(host_of(web))
+            for chunk in re.findall(r"[Ee]-?mail(?: addresses)?:?\s*([^<]{3,300})", text):
+                out.update(m.lower().rstrip(".") for m in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", chunk))
     elif kind == "names":
         out.update(l.strip() for l in text.splitlines() if re.fullmatch(r"[a-z0-9][a-z0-9@._+-]{1,80}", l.strip()))
     return {x for x in out if x and x not in SHARED}
@@ -117,7 +167,7 @@ def update(quiet=False, only=None):
     folder = writable_state() / "feeds"
     folder.mkdir(parents=True, exist_ok=True)
     failed = []
-    for name, (url, kind, least) in FEEDS.items():
+    for name, (url, kind, least) in all_feeds().items():
         if only and name not in only:
             continue
         try:
@@ -164,21 +214,132 @@ def lines_of(*paths):
     return [l for l in out if l]
 
 
+def config_dir():
+    return pathlib.Path(ENV("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))) / "suspcheck"
+
+
+# kind: (file, source, default level of an entry, what it holds, help)
+KINDS = {
+    "domains": ("blocked-domains.txt", "custom-domains", "ask", "domains and domain suffixes",
+                "example.org matches the domain and everything under it; .gov.xx matches every name ending that way."),
+    "maintainers": ("denied-maintainers.txt", "custom-maintainers", "block", "AUR accounts, GitHub owners, e-mail addresses",
+                    "an account name, a full address, or @domain."),
+    "packages": ("compromised-packages.txt", "custom-packages", "block", "package names", "a pkgbase or pkgname."),
+    "npm": ("malicious-npm.txt", "custom-packages", "block", "npm package names", "JavaScript packages that must never be pulled in."),
+    "urls": ("blocked-urls.txt", "custom-urls", "ask", "URL patterns", "a pattern with * and ?, matched against the whole address."),
+    "country-rules": ("country-rules.txt", "country-rules", "ask", "contact-address suffixes",
+                      "a suffix such as .xx. It is compared with the contact addresses of maintainers and contributors only."),
+    "locations": ("locations.txt", "locations", "ask", "places on GitHub profiles", "a place name, matched against the profile text."),
+    "timezones": ("timezones.txt", "timezone-hints", "warn", "commit time zones", "an offset such as +0300 (many countries share each one)."),
+    "state-domains": ("state-domains.txt", "state-domains", "ask", "state domains (shipped list)", "same as domains."),
+    "sanctioned": ("sanctioned-entities.txt", "sanctions-named", "block", "entities named on official sanctions lists",
+                   "a domain or e-mail domain of an entity that a list names; always BLOCK, only your own allow list can override."),
+    "allow": ("allow-domains.txt", "custom-domains", "allow", "domains that are never reported", "a domain you trust."),
+}
+LEVELS = ("allow", "warn", "ask", "block")
+
+
+def parse_entries(path, origin, kind):
+    out = []
+    try:
+        text = path.read_text()
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        body, _, note = raw.partition("#")
+        words = body.split()
+        if not words:
+            continue
+        value, level = words[0], ""      # no level written: the list takes the mode of its source
+        if len(words) > 1 and words[1].lower() in LEVELS:
+            level = words[1].lower()
+        if kind == "allow":
+            level = "allow"
+        out.append({"value": value, "level": level, "note": note.strip(), "origin": origin})
+    return out
+
+
+def entries(kind):
+    """The entries of a list: shipped, then the administrator's, then the user's. '!value' removes an entry of an earlier layer."""
+    name = KINDS[kind][0]
+    rows, mask = [], set()
+    for origin, folder in (("shipped", SHARE), ("admin", ETC), ("user", config_dir())):
+        for row in parse_entries(folder / name, origin, kind):
+            if row["value"].startswith("!"):
+                mask.add(row["value"][1:].lower())
+                rows = [r for r in rows if r["value"].lower() != row["value"][1:].lower()]
+            else:
+                rows = [r for r in rows if r["value"].lower() != row["value"].lower()] + [row]
+    if kind == "domains":
+        rows += [dict(r, level="allow") for r in entries("allow")]
+    return rows
+
+
 def local_list(name):
-    """Packaged list, then the administrator's and the user's additions; a line '!entry' takes an entry out again."""
-    config = pathlib.Path(ENV("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))) / "suspcheck"
-    values = lines_of(SHARE / name, ETC / name, config / name)
-    removed = {v[1:] for v in values if v.startswith("!")}
-    return [v for v in values if not v.startswith("!") and v not in removed]
+    for kind, spec in KINDS.items():
+        if spec[0] == name:
+            return [r["value"] for r in entries(kind) if r["level"] != "allow" or kind == "allow"]
+    return lines_of(SHARE / name, ETC / name, config_dir() / name)
+
+
+def default_settings():
+    return {"enabled": "yes", "cap": "block", "online": "yes", "github_profile": "no", "block_score": "60", "confirm_score": "30"}
 
 
 def settings():
-    out = {"jurisdiction": "confirm", "github_location": "yes", "online": "yes", "block_score": "60", "confirm_score": "30"}
-    config = pathlib.Path(ENV("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))) / "suspcheck"
-    for line in lines_of(ETC / "suspcheck.conf", config / "suspcheck.conf"):
-        key, _, value = line.partition("=")
-        if key.strip() in out:
-            out[key.strip()] = value.strip()
+    """cap: the strictest thing suspcheck may do (allow = only tell, ask, block). mode.SOURCE: off | warn | ask | block."""
+    out = default_settings()
+    modes = {k: v[2] for k, v in SOURCE_INFO.items()}
+    for key, value in read_conf(ETC / "suspcheck.conf") + read_conf(config_dir() / "suspcheck.conf"):
+        if key.startswith("mode."):
+            if key[5:] in SOURCE_INFO and value in ("off", "warn", "ask", "block"):
+                modes[key[5:]] = value
+        elif key == "jurisdiction":                 # the old single switch
+            if value in ("warn", "confirm", "ask", "block"):
+                for source in ("state-domains", "country-rules"):
+                    modes[source] = {"confirm": "ask"}.get(value, value)
+        elif key == "github_location":
+            out.setdefault("github_location", value)
+        elif key in out:
+            out[key] = value
+    for key in config_extras():
+        modes.setdefault(key, "ask")
+    out["modes"] = modes
+    if out["cap"] not in CAP_ORDER:
+        out["cap"] = "block"
+    return out
+
+
+def read_conf(path):
+    out = []
+    try:
+        for line in path.read_text().splitlines():
+            line = line.split("#")[0].strip()
+            key, sep, value = line.partition("=")
+            if sep:
+                out.append((key.strip(), value.strip()))
+    except OSError:
+        pass
+    return out
+
+
+def custom_feeds():
+    try:
+        rows = json.loads((config_dir() / "feeds.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return {r["id"]: r for r in rows if isinstance(r, dict) and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,30}", str(r.get("id", "")))
+            and r.get("format") in ("hosts", "names", "ofac", "uk", "eu", "un") and str(r.get("url", "")).startswith(("https://", "http://"))}
+
+
+def config_extras():
+    return [f"feed-{i}" for i in custom_feeds()]
+
+
+def all_feeds():
+    out = dict(FEEDS)
+    for ident, row in custom_feeds().items():
+        out[f"feed-{ident}"] = (row["url"], row["format"], int(row.get("least", 1)))
     return out
 
 
@@ -192,6 +353,21 @@ def listed(host, entries):
         if name in entries:
             return name
     return None
+
+
+def match_domain(host, rows):
+    """The first row whose domain (or suffix, written with a leading dot) the host falls under; rows of level allow win."""
+    host = host.lower().strip(".")
+    hit = None
+    for row in rows:
+        value = row["value"].lower()
+        if value.startswith("."):
+            ok = host.endswith(value) or host == value[1:]
+        else:
+            ok = host == value or host.endswith("." + value)
+        if ok and (hit is None or row["level"] == "allow"):
+            hit = row
+    return hit
 
 
 # ---------------------------------------------------------------- patterns -------------------------------------------------
@@ -222,16 +398,48 @@ RULES = [
 SCRIPT_NAMES = re.compile(r"(^PKGBUILD$|\.install$|\.hook$|\.sh$|\.bash$|\.service$|\.timer$|\.desktop$|\.py$|\.js$|\.pl$|\.patch$|\.diff$|\.conf$|\.rules$)")
 
 
+SOURCE_OF = {"orphan": "aur-metadata", "brand-new": "aur-metadata", "maintainer-changed": "aur-metadata", "lookalike-name": "aur-metadata",
+             "no-metadata": "aur-metadata", "incident-list": "aur-incidents", "new-js-tooling": "history", "new-install-script": "history",
+             "new-committer": "history"}
+LIST_SOURCES = {name for name, info in SOURCE_INFO.items() if info[1] in ("malware", "sanctions", "state", "country", "custom")
+                and name != "aur-incidents"}
+
+
 class Findings:
     def __init__(self):
         self.items = {}
 
-    def add(self, ident, score, text, where="", kind="malware"):
-        if ident not in self.items:
-            self.items[ident] = {"id": ident, "score": score, "text": text, "where": where, "kind": kind}
+    def add(self, ident, score, text, where="", kind="malware", source=None, level=None, tier=None, entry=False):
+        """level: warn | ask | block (default from the score); entry: the level was written by a person into a list."""
+        if ident in self.items:
+            return
+        if level is None:
+            # analysis findings only add up (see verdict); a list hit has the level of its list
+            level = "block" if score >= 100 else "warn"
+        self.items[ident] = {"id": ident, "score": score, "text": text, "where": where, "kind": kind,
+                             "source": source or SOURCE_OF.get(ident.split(":")[0], "patterns"), "level": level, "tier": tier,
+                             "entry": entry}
 
     def score(self, kind=None):
         return sum(f["score"] for f in self.items.values() if kind in (None, f["kind"]))
+
+    def effective(self, config):
+        """Each finding with the level it really has after the modes of its source and the global cap; findings of a source that is off vanish."""
+        out, cap = [], CAP_ORDER[config["cap"]]
+        hard_sources = {n for n, i in SOURCE_INFO.items() if i[1] == "sanctions"} | {"state-domains"} | {f"feed-{i}" for i in custom_feeds()}
+        for f in self.items.values():
+            mode = config["modes"].get(f["source"], "block")
+            if mode == "off":
+                continue
+            level = f["level"]
+            if f["source"] in LIST_SOURCES and not f["entry"]:
+                level = mode if mode in RANK else level                 # a list hit has the level of its list
+            elif not f["entry"]:
+                level = min(level, mode, key=lambda x: RANK[x])         # analysis can only be tuned down
+            rank = min(RANK[level], cap)
+            out.append(dict(f, level=[k for k, v in RANK.items() if v == rank][0], declared=f["level"],
+                            hard=f["source"] in hard_sources and rank == 3))
+        return out
 
 
 def logical_lines(text, patch=False):
@@ -370,37 +578,139 @@ def addresses(files):
     return hosts, mails
 
 
-def check_addresses(files, findings, config):
+def contact_addresses(files, folder):
+    """E-mail addresses that a maintainer or contributor gave as their contact: header comments of the recipe and commit authors."""
+    found = {}
+    pkgbuild = files.get("PKGBUILD", b"").decode("utf-8", "replace")
+    for number, line in enumerate(pkgbuild.splitlines()[:60], 1):
+        if re.match(r"\s*#\s*(co-?maintainer|maintainer|contributor|author|packager)\b", line, re.I):
+            for mail in re.findall(r"[\w.+-]+(?:@| at | \[at\] )[\w-]+(?:(?:\.| dot )[\w-]+)+", line):
+                mail = re.sub(r" \[?at\]? ", "@", mail).replace(" dot ", ".").lower()
+                if "@" in mail:
+                    found.setdefault(mail, f"PKGBUILD:{number}")
+    if (pathlib.Path(folder) / ".git").exists():
+        for mail in set(git(folder, "log", "-n", "300", "--format=%ae%n%ce").split()):
+            if "@" in mail:
+                found.setdefault(mail.lower(), "git history")
+    return {m: w for m, w in found.items() if m.split("@", 1)[1] not in ("users.noreply.github.com", "noreply.github.com", "localhost")}
+
+
+def log_override(host, feeds, named_rows):
+    """A host the user allowed although a sanctions list names it: written to overrides.log, so it can be seen later."""
+    hit = [n for n, v in feeds if listed(host, v)] + (["sanctions-named"] if match_domain(host, [r for r in named_rows if r["level"] != "allow"]) else [])
+    if hit:
+        try:
+            USER.mkdir(parents=True, exist_ok=True)
+            with open(USER / "overrides.log", "a") as log:
+                log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {host} allowed by your own allow list although it is on: {', '.join(hit)}\n")
+        except OSError:
+            pass
+
+
+def check_addresses(files, findings, config, folder="."):
     hosts, mails = addresses(files)
-    allowed = set(local_list("allow-domains.txt"))
-    malware = [(n, feed_set(n)) for n in ("malware-urlhaus", "malware-hagezi", "phishing")]
-    malware.append(("your list", set(local_list("malware-domains.txt"))))
-    sanctions = feed_set("sanctions-ofac") | feed_set("sanctions-uk")
-    blocked = local_list("blocked-domains.txt")
-    suffixes = [b for b in blocked if b.startswith(".")]
-    exact = {b for b in blocked if not b.startswith(".")}
+    modes = config["modes"]
+    domain_rows = entries("domains")
+    url_rows = entries("urls")
+    state_rows = entries("state-domains")
+    named_rows = entries("sanctioned")
+    sources = [(n, feed_set(n)) for n in ("malware-urlhaus", "malware-hagezi", "phishing") if modes.get(n) != "off"]
+    sources.append(("your own malware list", set(local_list("malware-domains.txt"))))
+    sanction_feeds = [(n, feed_set(n)) for n in ("sanctions-ofac", "sanctions-eu", "sanctions-uk", "sanctions-un") + tuple(config_extras())
+                      if modes.get(n, "block") != "off" and (n.startswith("sanctions") or n.startswith("feed-"))]
     for host, where in hosts.items():
-        if listed(host, allowed):
+        mine = match_domain(host, domain_rows)
+        if mine and mine["level"] == "allow":
+            log_override(host, sanction_feeds, named_rows)
             continue
-        for list_name, entries in malware:
-            if listed(host, entries):
-                findings.add(f"bad-host:{host}", 100, f"{host} is on a malware or phishing list ({list_name})", where)
+        for list_name, values in sources:
+            if listed(host, values):
+                findings.add(f"bad-host:{host}", 100, f"{host} is on a malware or phishing list ({list_name})", where,
+                             source=list_name if list_name in SOURCE_INFO else "malware-hagezi", level="block")
                 break
-        if listed(host, sanctions):
-            findings.add(f"sanctioned:{host}", 60, f"{host} belongs to an entry of an official sanctions list", where, "jurisdiction")
-        elif listed(host, exact) or any(host.endswith(s) for s in suffixes):
-            findings.add(f"jurisdiction:{host}", 30, f"{host} is in a domain you chose to be asked about", where, "jurisdiction")
+        for list_name, values in sanction_feeds:
+            if listed(host, values):
+                findings.add(f"sanctioned:{host}", 60, f"{host} belongs to an entry of an official sanctions list ({SOURCE_INFO.get(list_name, (list_name,))[0]})",
+                             where, "jurisdiction", source=list_name)
+                break
+        named = match_domain(host, named_rows)
+        if named and named["level"] != "allow":
+            findings.add(f"sanctioned:{host}", 60, f"{host} belongs to an entity named on an official sanctions list" + (f" ({named['note']})" if named["note"] else ""),
+                         where, "jurisdiction", source="sanctions-named", level="block")
+        state = match_domain(host, state_rows)
+        if state and state["level"] != "allow":
+            findings.add(f"state:{host}", 30, f"{host} is a government, military or state-corporation domain" + (f" ({state['note']})" if state["note"] else ""),
+                         where, "jurisdiction", source="state-domains", level=state["level"] or None, entry=bool(state["level"]))
+        if mine:
+            findings.add(f"domain:{host}", 30, f"{host} is in your own domain list", where, "jurisdiction", source="custom-domains",
+                         level=mine["level"] or None, entry=bool(mine["level"]))
+    for number_url in set(re.findall(r"\b(?:https?|ftp)://[^\s\"'()<>|`]+", b"\n".join(files.values()).decode("utf-8", "replace"))):
+        for row in url_rows:
+            if row["level"] != "allow" and fnmatch.fnmatch(number_url.lower(), row["value"].lower()):
+                findings.add(f"url:{number_url[:80]}", 30, f"{number_url[:100]} matches your URL pattern {row['value']}", "", "jurisdiction",
+                             source="custom-urls", level=row["level"] or None, entry=bool(row["level"]))
+    sanction_mail = set().union(*[v for _, v in sanction_feeds]) if sanction_feeds else set()
     for mail, where in mails.items():
         domain = mail.split("@", 1)[1]
-        if mail in sanctions or domain not in MAILPROVIDERS and listed(domain, sanctions):
-            findings.add(f"sanctioned:{mail}", 60, f"{mail} is on an official sanctions list", where, "jurisdiction")
-        elif listed(domain, exact) or any(domain.endswith(s) for s in suffixes):
-            findings.add(f"jurisdiction:{mail}", 30, f"{mail} is at a domain you chose to be asked about", where, "jurisdiction")
+        if mail in sanction_mail or domain not in MAILPROVIDERS and listed(domain, sanction_mail):
+            findings.add(f"sanctioned:{mail}", 60, f"{mail} is on an official sanctions list", where, "jurisdiction", source="sanctions-ofac" if modes.get("sanctions-ofac") != "off" else "sanctions-eu")
+        elif domain not in MAILPROVIDERS and (match_domain(domain, named_rows) or {}).get("level", "allow") != "allow":
+            findings.add(f"sanctioned:{mail}", 60, f"{mail} is at a domain of an entity named on an official sanctions list", where, "jurisdiction",
+                         source="sanctions-named", level="block")
+        elif domain not in MAILPROVIDERS:
+            row = match_domain(domain, state_rows)
+            if row and row["level"] != "allow":
+                findings.add(f"state:{mail}", 30, f"{mail} is at a government, military or state-corporation domain", where, "jurisdiction",
+                             source="state-domains", level="ask", entry=True)   # an address is only asked about, never banned
+            mine = match_domain(domain, domain_rows)
+            if mine and mine["level"] != "allow":
+                findings.add(f"domain:{mail}", 30, f"{mail} is at a domain in your own list", where, "jurisdiction", source="custom-domains",
+                             level=mine["level"] or None, entry=bool(mine["level"]))
 
 
-def github_locations(files, findings):
-    """The public profile location of a GitHub account the sources come from (information only)."""
-    places = local_list("blocked-locations.txt")
+def check_people(files, findings, config, folder):
+    """Maintainers and contributors: named accounts, and the factual signal of a contact address on a suffix the user watches.
+    Nothing here knows or guesses where a person is from; an address suffix is only an address suffix."""
+    rules = [r for r in entries("country-rules") if r["level"] != "allow"]
+    allow = [r["value"].lower() for r in entries("country-rules") if r["level"] == "allow"]
+    contacts = contact_addresses(files, folder)
+    for mail, where in contacts.items():
+        domain = mail.split("@", 1)[1]
+        if any(domain.endswith(a) for a in allow):
+            continue
+        for name in ("sanctions-ofac", "sanctions-eu", "sanctions-uk", "sanctions-un"):
+            if config["modes"].get(name, "block") != "off" and mail in feed_set(name):
+                findings.add(f"sanctioned:{mail}", 60, f"the contact address {mail} is on an official sanctions list", where, "jurisdiction", source=name)
+        for row in rules:
+            if domain.endswith(row["value"].lower()):
+                note = f" ({row['note']})" if row["note"] else ""
+                findings.add(f"contact-suffix:{row['value']}:{mail}", 40,
+                             f"a contact address of a maintainer or contributor ends in {row['value']}{note}: {mail}. "
+                             f"This is only the suffix of an address; it says nothing about who the person is",
+                             where, "jurisdiction", source="country-rules", level=row["level"], tier="alert", entry=True)
+                break
+    denied = [r for r in entries("maintainers") if r["level"] != "allow"]
+    for row in denied:
+        value = row["value"].lower()
+        for mail in contacts:
+            if value == mail or value.startswith("@") and mail.endswith(value):
+                findings.add(f"denied-contact:{mail}", 60, f"the contact address {mail} is on your list of maintainers", contacts[mail],
+                             "jurisdiction", source="custom-maintainers", level=row["level"] or None, entry=bool(row["level"]))
+    zones = [r for r in entries("timezones") if r["level"] != "allow"]
+    if zones and (pathlib.Path(folder) / ".git").exists():
+        used = set(git(folder, "log", "-n", "300", "--format=%ad", "--date=format:%z").split())
+        for row in zones:
+            if row["value"] in used:
+                findings.add(f"timezone:{row['value']}", 5, f"some commits were made in the time zone UTC{row['value'][:3]}:{row['value'][3:]}. "
+                             "This is a weak hint: many countries share every time zone", "git history", "jurisdiction",
+                             source="timezone-hints", level=row["level"], tier="alert", entry=True)
+
+
+def github_profiles(files, findings, config):
+    """Optional, online: the public profile of the GitHub accounts the sources come from. A domain suffix of the profile's
+    website or public address is checked like a contact address; a place is checked only against places the user listed."""
+    rules = [r for r in entries("country-rules") if r["level"] != "allow"]
+    places = [r for r in entries("locations") if r["level"] != "allow"]
     owners = []
     for source in array(files.get("PKGBUILD", b"").decode("utf-8", "replace"), "source"):
         match = re.search(r"github\.com[/:]([A-Za-z0-9-]+)/", source)
@@ -408,22 +718,32 @@ def github_locations(files, findings):
             owners.append(match.group(1))
     cache = USER / "github"
     for owner in owners[:3]:
-        saved = cache / owner
+        saved = cache / (owner + ".json")
         try:
             if saved.is_file() and time.time() - saved.stat().st_mtime < 30 * DAY:
-                location = saved.read_text()
+                profile = json.loads(saved.read_text())
             else:
-                location = json.loads(fetch(f"https://api.github.com/users/{owner}", 100_000, 5)).get("location") or ""
+                profile = json.loads(fetch(f"https://api.github.com/users/{owner}", 100_000, 5))
+                profile = {k: profile.get(k) or "" for k in ("blog", "email", "location")}
                 cache.mkdir(parents=True, exist_ok=True)
-                saved.write_text(location)
+                saved.write_text(json.dumps(profile))
         except Exception:
             continue
-        for place in places:
-            if re.search(rf"\b{re.escape(place)}\b", location, re.I):
-                findings.add(f"location:{owner}", 10, f"the GitHub account {owner} gives the location '{location[:60]}'", "source", "jurisdiction")
+        hosts = {host_of(profile.get("blog", "")), (profile.get("email") or "@").split("@", 1)[1].lower()} - {""}
+        for host in hosts:
+            for row in rules:
+                if host.endswith(row["value"].lower()):
+                    findings.add(f"profile-suffix:{owner}:{row['value']}", 40,
+                                 f"the public GitHub profile of {owner} gives a website or address ending in {row['value']}: {host}. "
+                                 "This is only the suffix of an address; it says nothing about who the person is",
+                                 "GitHub profile", "jurisdiction", source="country-rules", level=row["level"], tier="alert", entry=True)
+        for row in places:
+            if re.search(rf"\b{re.escape(row['value'])}\b", profile.get("location", ""), re.I):
+                findings.add(f"location:{owner}", 10, f"the GitHub profile of {owner} names a place you listed: {profile['location'][:60]}",
+                             "GitHub profile", "jurisdiction", source="locations", level=row["level"], tier="alert", entry=True)
 
 
-# ---------------------------------------------------------------- the AUR and history --------------------------------------
+
 def one_edit(a, b):
     if a == b or abs(len(a) - len(b)) > 1:
         return False
@@ -524,15 +844,19 @@ def check_history(folder, files, findings, state):
 
 # ---------------------------------------------------------------- verdict --------------------------------------------------
 def verdict(findings, config):
-    block, confirm = int(config["block_score"]), int(config["confirm_score"])
-    harmful, place = findings.score("malware"), findings.score("jurisdiction")
-    if harmful >= block or any(f["score"] >= 100 for f in findings.items.values()):
-        return "block"
-    if config["jurisdiction"] == "block" and place >= confirm:
-        return "block"
-    if harmful >= confirm or config["jurisdiction"] == "confirm" and place >= confirm:
-        return "confirm"
-    return "pass"
+    """pass | confirm (ask first) | block, from the effective level of every finding."""
+    effective = findings.effective(config)
+    top = max((RANK[f["level"]] for f in effective if f["source"] in LIST_SOURCES or f["score"] >= 100), default=0)
+    soft = sum(f["score"] for f in effective if f["source"] not in LIST_SOURCES and f["level"] != "block")
+    if top >= 3 or soft >= int(config["block_score"]):
+        level = "block"
+    elif top == 2 or soft >= int(config["confirm_score"]):
+        level = "confirm"
+    else:
+        return "pass"
+    limit = {"allow": "pass", "ask": "confirm", "block": "block"}[config["cap"]]
+    order = ["pass", "confirm", "block"]
+    return order[min(order.index(level), order.index(limit))]
 
 
 def inspect(folder, config, online=True):
@@ -548,23 +872,37 @@ def inspect(folder, config, online=True):
     state = load_state(base)
     if online and not config["online"] == "no":
         check_reputation(base, findings, config, state)
-        if config["github_location"] == "yes":
-            github_locations(files, findings)
+        if config["github_profile"] == "yes":
+            github_profiles(files, findings, config)
     else:
         check_reputation(base, findings, dict(config, online="no"), state)
-    check_addresses(files, findings, config)
+    check_addresses(files, findings, config, folder)
+    check_people(files, findings, config, folder)
     check_history(folder, files, findings, state)
     return base, files, findings, state
 
 
-def report(base, findings, level, out=sys.stderr):
+def result_of(base, findings, config):
+    level = verdict(findings, config)
+    effective = sorted(findings.effective(config), key=lambda f: (f["tier"] != "alert", -RANK[f["level"]], -f["score"]))
+    return {"base": base, "verdict": {"confirm": "ask"}.get(level, level), "level": level, "score": findings.score(),
+            "findings": [{k: f[k] for k in ("id", "source", "level", "tier", "text", "where", "score")} for f in effective]}
+
+
+def report(base, findings, level, out=sys.stderr, config=None):
+    config = config or settings()
     colour = out.isatty()
     paint = lambda code, text: f"\033[{code}m{text}\033[0m" if colour else text
     word = {"block": paint("1;31", "BLOCKED"), "confirm": paint("1;33", "ASK FIRST"), "pass": paint("32", "ok")}[level]
+    effective = sorted(findings.effective(config), key=lambda f: (f["tier"] != "alert", -RANK[f["level"]], -f["score"]))
     print(f"suspcheck: {base}: {word} (risk {findings.score()})", file=out)
-    for f in sorted(findings.items.values(), key=lambda f: -f["score"]):
-        mark = "!!" if f["score"] >= 60 else "! " if f["score"] >= 20 else "- "
-        print(f"  {mark} {f['text']}\n       {f['where']}", file=out)
+    for f in effective:
+        if f["tier"] == "alert":
+            print(paint("1;35", f"  ALERT [{f['source']}]: ") + f["text"] + f"\n       {f['where']}\n       Build this package anyway?", file=out)
+    for f in effective:
+        if f["tier"] != "alert":
+            mark = {"block": "!!", "ask": "! ", "warn": "- "}[f["level"]]
+            print(f"  {mark} {f['text']}\n       {f['where']}", file=out)
 
 
 def ask(prompt):
@@ -588,9 +926,25 @@ def refresh_if_stale():
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def remember(result):
+    """Every scan goes into the history the settings window shows (the last 300)."""
+    try:
+        USER.mkdir(parents=True, exist_ok=True)
+        path = USER / "history.jsonl"
+        lines = path.read_text().splitlines()[-299:] if path.exists() else []
+        lines.append(json.dumps(dict(result, time=int(time.time()))))
+        path.write_text("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
 def check(folder, quiet=False):
     """The whole check of one folder, with the question to the user. True: go on."""
     config = settings()
+    if config["enabled"] == "no":
+        if not quiet:
+            print("suspcheck: switched off in the settings, nothing was checked", file=sys.stderr)
+        return True
     refresh_if_stale()
     files = package_files(folder)
     key = digest(files)
@@ -599,15 +953,26 @@ def check(folder, quiet=False):
         return True
     base, files, findings, state = inspect(folder, config)
     level = verdict(findings, config)
+    remember(result_of(base, findings, config))
     permanent = USER / "allowed" / base
-    if permanent.is_file() and permanent.read_text() == key or base in ENV("SUSPCHECK_ALLOW", "").split():
+    unlocked = not any(x.get("hard") for x in findings.effective(config)) or level == "pass"     # a sanctions hit takes the password, nothing else
+    if unlocked and (permanent.is_file() and permanent.read_text() == key or base in ENV("SUSPCHECK_ALLOW", "").split()):
         if level != "pass":
             print(f"suspcheck: {base}: allowed by you although it scores {findings.score()}", file=sys.stderr)
             quiet = True
         level = "pass"
         findings.items.clear()
     if level != "pass" or not quiet and findings.items:
-        report(base, findings, level)
+        report(base, findings, level, config=config)
+    hard = [x for x in findings.effective(config) if x.get("hard")] if level == "block" else []
+    if hard:
+        print(f"suspcheck: {hard[0]['text']}.\n  It is on an official sanctions list. Building it needs your sudo password.", file=sys.stderr)
+        if not sudo_password():
+            print("suspcheck: stopped. (To allow the domain for good: suspcheck allow-domain HOST, which also needs the password.)", file=sys.stderr)
+            return False
+        log_event("built although a sanctions list names it: " + base + " (" + ", ".join(sorted({x["id"] for x in hard})) + ")")
+        rest = [x["level"] for x in findings.effective(config) if not x.get("hard")]
+        level = "block" if "block" in rest else "confirm" if "ask" in rest else "pass"
     if level == "block":
         answer = ask(f"To build it anyway type the package name ({base}), anything else stops: ")
         if answer != base:
@@ -771,7 +1136,7 @@ def setup(system):
 
 
 def status():
-    for name in FEEDS:
+    for name in all_feeds():
         path = feed_path(name)
         age = f"{int((time.time() - path.stat().st_mtime) / 3600)} h old" if path else "NOT DOWNLOADED (suspcheck update)"
         print(f"  {name:<16} {age}")
@@ -781,6 +1146,247 @@ def status():
         state = "connected" if path.is_file() and mark in path.read_text() else "not connected"
         print(f"  {label:<16} {state}")
     return True
+
+
+def sudo_password():
+    """Overriding a sanctions-list hit takes a deliberate act: the user's sudo password (asked by sudo itself, on the terminal)."""
+    command = ENV("SUSPCHECK_SUDO", "sudo -k -v").split()
+    try:
+        return subprocess.run(command, stdin=None, check=False).returncode == 0
+    except OSError:
+        return False
+
+
+def log_event(text):
+    try:
+        USER.mkdir(parents=True, exist_ok=True)
+        with open(USER / "overrides.log", "a") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+    except OSError:
+        pass
+
+
+def allow_domain(host):
+    """The deliberate local override: the domain goes into the user's own allow list, dated, and every use is logged."""
+    host = host.strip().lower().lstrip(".")
+    if not re.fullmatch(r"[a-z0-9.-]+\.[a-z0-9-]+|[a-z0-9-]+", host):
+        print(f"suspcheck: not a domain: {host!r}", file=sys.stderr)
+        return 1
+    if not sudo_password():
+        print("suspcheck: the password was not accepted; nothing changed", file=sys.stderr)
+        return 1
+    folder = config_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    log_event(f"{host} put on the allow list by you")
+    with open(folder / "allow-domains.txt", "a") as out:
+        out.write(f"{host}   # allowed by you on {time.strftime('%Y-%m-%d')}\n")
+    print(f"suspcheck: {host} is now in {folder / 'allow-domains.txt'}; it will be logged whenever that hides a sanctions-list hit")
+    return 0
+
+
+def user_conf_set(key, value):
+    path = config_dir() / "suspcheck.conf"
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        lines = []
+    lines = [l for l in lines if l.split("#")[0].partition("=")[0].strip() != key]
+    if value is not None:
+        lines.append(f"{key} = {value}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def user_list_write(kind, rows_text):
+    path = config_dir() / KINDS[kind][0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(rows_text)
+
+
+def user_rows(kind):
+    path = config_dir() / KINDS[kind][0]
+    try:
+        return path.read_text().splitlines()
+    except OSError:
+        return []
+
+
+def feed_info():
+    out = []
+    for name, (url, kind, least) in all_feeds().items():
+        path = feed_path(name)
+        count = 0
+        if path:
+            count = len(json.loads(path.read_text() or "{}")) if kind == "meta" else len(feed_set(name))
+        info = SOURCE_INFO.get(name) or (name, "custom", "ask", "your feed", url)
+        out.append({"id": name, "name": info[0], "group": info[1], "licence": info[3], "home": info[4] or url, "url": url, "format": kind,
+                    "entries": count, "age_hours": int((time.time() - path.stat().st_mtime) / 3600) if path else None,
+                    "user_added": name.startswith("feed-")})
+    return out
+
+
+def api(args):
+    """The interface of the settings window (and of scripts): every answer is one JSON document on stdout."""
+    def out(data):
+        print(json.dumps(data, ensure_ascii=False))
+        return 0
+    def fail(text):
+        print(json.dumps({"error": text}))
+        return 1
+    if not args:
+        return fail("api STATE | SET | LIST | FEEDS | UPDATE | CACHE | ALLOWED | SCAN | HISTORY | OVERRIDES")
+    cmd, rest = args[0], args[1:]
+    config = settings()
+    if cmd == "state":
+        sources = [{"id": k, "name": v[0], "group": v[1], "default": v[2], "mode": config["modes"].get(k, v[2]), "licence": v[3], "home": v[4]}
+                   for k, v in SOURCE_INFO.items()]
+        sources += [{"id": f"feed-{i}", "name": r.get("name") or i, "group": "custom", "default": "ask", "mode": config["modes"].get(f"feed-{i}", "ask"),
+                     "licence": r.get("licence", "yours"), "home": r["url"]} for i, r in custom_feeds().items()]
+        kinds = {k: {"file": v[0], "source": v[1], "holds": v[3], "help": v[4], "count": len(entries(k))} for k, v in KINDS.items()}
+        paths = {"shared": str(SHARE), "admin": str(ETC), "user": str(config_dir()), "cache": str(USER), "system_feeds": str(SYSTEM / "feeds")}
+        return out({"version": VERSION, "enabled": config["enabled"], "cap": config["cap"], "online": config["online"], "github_profile": config["github_profile"],
+                    "block_score": config["block_score"], "confirm_score": config["confirm_score"], "sources": sources, "kinds": kinds, "paths": paths,
+                    "connected": {"paru": "suspcheck" in _read(pathlib.Path("/etc/paru.conf")) or "suspcheck" in _read(pathlib.Path.home() / ".config/paru/paru.conf"),
+                                  "yay": "suspcheck" in _read(pathlib.Path.home() / ".config/yay/init.lua")}})
+    if cmd == "set" and len(rest) == 2:
+        key, value = rest
+        if key in ("enabled", "cap", "online", "github_profile", "block_score", "confirm_score") or key.startswith("mode."):
+            ok = {"enabled": ("yes", "no"), "cap": tuple(CAP_ORDER), "online": ("yes", "no"), "github_profile": ("yes", "no")}.get(key)
+            if key.startswith("mode."):
+                ok = ("off", "warn", "ask", "block")
+                if key[5:] not in config["modes"]:
+                    return fail("unknown source")
+            if ok and value not in ok or key.endswith("_score") and not value.isdigit():
+                return fail("value not allowed")
+            user_conf_set(key, value)
+            return out({"ok": True})
+        return fail("unknown setting")
+    if cmd == "unset" and rest:
+        user_conf_set(rest[0], None)
+        return out({"ok": True})
+    if cmd == "list" and rest:
+        action, kind = rest[0], rest[1] if len(rest) > 1 else ""
+        if kind not in KINDS:
+            return fail("unknown list")
+        if action == "show":
+            return out({"kind": kind, "entries": entries(kind), "default_level": KINDS[kind][2]})
+        value = rest[2] if len(rest) > 2 else ""
+        if action == "add" and value:
+            if not re.fullmatch(r"[^\s#]{1,200}", value):
+                return fail("not a valid entry")
+            level = rest[3] if len(rest) > 3 and rest[3] in LEVELS else ""
+            note = " ".join(rest[4:] if level else rest[3:]).replace("\n", " ")
+            lines = [l for l in user_rows(kind) if l.split("#")[0].split()[:1] != [value]]
+            lines.append(f"{value} {level}".rstrip() + (f"   # {note}" if note else ""))
+            user_list_write(kind, "\n".join(lines) + "\n")
+            return out({"ok": True})
+        if action == "remove" and value:
+            mine = [l for l in user_rows(kind) if l.split("#")[0].split()[:1] != [value]]
+            if any(r["value"] == value and r["origin"] != "user" for r in entries(kind)):
+                mine.append(f"!{value}")                 # a shipped or administrator's entry is masked, not deleted
+            user_list_write(kind, "\n".join(mine) + "\n" if mine else "")
+            return out({"ok": True})
+        if action == "reset":                             # drop the user's own layer
+            user_list_write(kind, "")
+            return out({"ok": True})
+        if action == "export" and value:
+            pathlib.Path(value).write_text("".join(f"{r['value']} {r['level']}".rstrip() + (f"   # {r['note']}" if r["note"] else "") + "\n"
+                                                    for r in entries(kind) if r["origin"] == "user"))
+            return out({"ok": True})
+        if action == "import" and value:
+            added = 0
+            try:
+                text = pathlib.Path(value).read_text(errors="replace")
+            except OSError as error:
+                return fail(str(error))
+            have = {l.split("#")[0].split()[0] for l in user_rows(kind) if l.split("#")[0].split()}
+            lines = user_rows(kind)
+            for raw in text.splitlines()[:50000]:
+                words = raw.split("#")[0].split()
+                if words and re.fullmatch(r"[^\s#]{1,200}", words[0]) and words[0] not in have:
+                    lines.append(raw.strip()[:300])
+                    have.add(words[0])
+                    added += 1
+            user_list_write(kind, "\n".join(lines) + "\n")
+            return out({"ok": True, "added": added})
+        return fail("list show|add|remove|reset|export|import KIND ...")
+    if cmd == "feeds":
+        return out({"feeds": feed_info()})
+    if cmd == "feed-add" and len(rest) >= 3:
+        ident = re.sub(r"[^a-z0-9-]+", "-", rest[0].lower()).strip("-")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,30}", ident) or not rest[1].startswith(("https://", "http://")) or rest[2] not in ("hosts", "names", "ofac", "uk", "eu", "un"):
+            return fail("feed-add ID URL FORMAT(hosts|names|ofac|uk|eu|un) [NAME]")
+        try:
+            rows = json.loads((config_dir() / "feeds.json").read_text())
+        except (OSError, ValueError):
+            rows = []
+        rows = [r for r in rows if r.get("id") != ident] + [{"id": ident, "url": rest[1], "format": rest[2], "name": " ".join(rest[3:]) or ident}]
+        (config_dir()).mkdir(parents=True, exist_ok=True)
+        (config_dir() / "feeds.json").write_text(json.dumps(rows, indent=1))
+        return out({"ok": True, "id": f"feed-{ident}"})
+    if cmd == "feed-remove" and rest:
+        try:
+            rows = json.loads((config_dir() / "feeds.json").read_text())
+        except (OSError, ValueError):
+            rows = []
+        (config_dir() / "feeds.json").write_text(json.dumps([r for r in rows if f"feed-{r.get('id')}" != rest[0]], indent=1))
+        return out({"ok": True})
+    if cmd == "update":
+        before = {n: feed_path(n) and feed_path(n).stat().st_mtime for n in all_feeds()}
+        failed = update(quiet=True, only=set(rest) or None)
+        return out({"failed": failed, "feeds": feed_info()})
+    if cmd == "cache" and rest:
+        name, needle = rest[0], (rest[1].lower() if len(rest) > 1 else "")
+        if name not in all_feeds():
+            return fail("unknown feed")
+        if all_feeds()[name][1] == "meta":
+            values = sorted(json.loads(feed_path(name).read_text())) if feed_path(name) else []
+        else:
+            values = sorted(feed_set(name))
+        found = [v for v in values if needle in v.lower()]
+        return out({"feed": name, "total": len(values), "matches": len(found), "entries": found[:500]})
+    if cmd == "allowed":
+        folder = USER / "allowed"
+        if rest[:1] == ["revoke"] and len(rest) > 1 and re.fullmatch(r"[a-z0-9@._+-]+", rest[1]):
+            try:
+                (folder / rest[1]).unlink()
+            except OSError:
+                pass
+            return out({"ok": True})
+        if rest[:1] == ["clear-accepted"]:
+            for item in (USER / "accepted").glob("*"):
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+            return out({"ok": True})
+        return out({"allowed": sorted(p.name for p in folder.glob("*")) if folder.is_dir() else [],
+                    "accepted": len(list((USER / "accepted").glob("*"))) if (USER / "accepted").is_dir() else 0})
+    if cmd == "scan" and rest:
+        base, files, findings, state = inspect(rest[0], config, online=config["online"] == "yes")
+        result = result_of(base, findings, config)
+        remember(result)
+        return out(result)
+    if cmd == "history":
+        try:
+            rows = [json.loads(l) for l in (USER / "history.jsonl").read_text().splitlines() if l.strip()]
+        except (OSError, ValueError):
+            rows = []
+        return out({"history": rows[-(int(rest[0]) if rest and rest[0].isdigit() else 50):][::-1]})
+    if cmd == "overrides":
+        try:
+            lines = (USER / "overrides.log").read_text().splitlines()[-200:]
+        except OSError:
+            lines = []
+        return out({"overrides": lines[::-1]})
+    return fail("unknown api command")
+
+
+def _read(path):
+    try:
+        return path.read_text()
+    except OSError:
+        return ""
 
 
 def makepkg(arguments):
@@ -804,7 +1410,7 @@ def main(argv):
         return 0 if check_packages(args) else 1
     if command == "update":
         failed = update(quiet="--quiet" in args)
-        return 1 if len(failed) == len(FEEDS) else 0
+        return 1 if len(failed) == len(all_feeds()) else 0
     if command == "allow" and args:
         folder = pathlib.Path(args[1]) if len(args) > 1 else None
         if not folder:
@@ -817,6 +1423,10 @@ def main(argv):
         write(USER / "allowed" / args[0], digest(package_files(folder)))
         print(f"suspcheck: {args[0]} is allowed as it is now")
         return 0
+    if command == "allow-domain" and args:
+        return allow_domain(args[0])
+    if command == "api":
+        return api(args)
     if command == "installed":
         return 0 if installed() else 1
     if command == "setup":

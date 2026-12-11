@@ -1,0 +1,41 @@
+# Government, military and state-corporation domains of Russia, Belarus, Iran, North Korea and China. Default level: ask.
+# Entries really named on an official sanctions list are not here but in the downloaded lists (and sanctioned-entities.txt): they BLOCK.
+# Format:   domain-or-.suffix   [allow|warn|ask|block]   # note.   Change levels or add your own in the settings window.
+# Compiled by hand from public information (2026-12-11); not an official list.
+.gov.ru   # Russian government
+.mil.ru   # Russian armed forces
+.gov.by   # Belarusian government
+.mil.by   # Belarusian armed forces
+.gov.ir   # Iranian government
+.mil.ir   # Iranian armed forces
+.gov.kp   # North Korean government
+.gov.cn   # Chinese government
+.mil.cn   # Chinese armed forces
+kremlin.ru   # president of Russia
+government.ru   # Russian government
+gazprom.ru   # state-controlled energy group
+gazprom.com
+rosneft.ru   # state-controlled energy group
+rosneft.com
+rostec.ru   # state defence-industry corporation
+rosatom.ru   # state nuclear corporation
+rosatom.com
+roscosmos.ru   # state space corporation
+rt.com   # state-funded media
+tass.ru   # state news agency
+tass.com
+ria.ru   # state media group
+sputniknews.com
+rg.ru   # government newspaper
+belta.by   # Belarusian state news agency
+irna.ir   # Iranian state news agency
+presstv.ir   # Iranian state media
+mfa.ir   # Iranian foreign ministry
+kcna.kp   # North Korean state news agency
+naenara.com.kp   # North Korean state portal
+xinhuanet.com   # Chinese state news agency
+cctv.com   # Chinese state broadcaster
+people.com.cn   # Chinese ruling-party newspaper
+norinco.com   # Chinese state defence group
+avic.com   # Chinese state aviation group
+cetc.com.cn   # Chinese state electronics group
